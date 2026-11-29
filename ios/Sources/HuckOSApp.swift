@@ -10,6 +10,7 @@ struct HuckOSApp: App {
 
 struct ContentView: View {
     @StateObject private var flasher = Flasher()
+    @StateObject private var log = LogReader()
     @State private var firmware: Data?
     @State private var source = "Nie pobrano"
     @State private var downloading = false
@@ -42,6 +43,19 @@ struct ContentView: View {
                         Button("Anuluj", role: .destructive) { flasher.cancel() }
                     }
                     Text(flasher.status)
+                }
+                Section("Log z huba") {
+                    Text("Po nieudanej próbie nie wyłączaj huba. Przytrzymaj przycisk 2 sekundy, aż zacznie migać na zielono.")
+                    Button(log.busy ? "Czytam…" : "Pobierz log") { log.start() }
+                        .disabled(log.busy || flasher.busy)
+                    Text(log.status)
+                    if !log.text.isEmpty {
+                        ShareLink("Udostępnij log", item: log.text)
+                        Button("Kopiuj log") { UIPasteboard.general.string = log.text }
+                        Text(log.text)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
                 }
             }
             .navigationTitle("HuckOS")

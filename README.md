@@ -21,6 +21,8 @@ Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja
 2. W aplikacji naciśnij **Pobierz z GitHuba**.
 3. Wyłącz huba, przytrzymaj zielony przycisk, aż zacznie migać na fioletowo, i trzymając go naciśnij **Wgraj na huba**. Puść po połączeniu.
 
+**Log:** po nieudanym parowaniu przytrzymaj przycisk 2 s (miga na zielono) i w aplikacji naciśnij **Pobierz log**. Log znika po wyłączeniu huba.
+
 Alternatywnie na code.pybricks.com wgraj `huck-os-pybricks.zip` z [wydania `firmware`](https://github.com/Eksemekse-dev/Huck-OS/releases/tag/firmware).
 
 Powrót do oryginału: przywrócenie firmware w Pybricks Code albo aktualizacja w aplikacji LEGO Powered Up.

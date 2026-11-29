@@ -48,8 +48,9 @@ jobs:
       - name: Make flashable files
         run: |
           mkdir out
-          cp pybricks/bricks/cityhub/build/firmware.zip out/
-          python3 tools/make_image.py out/firmware.zip out
+          # Only the 2.1.0 package is published: code.pybricks.com rejects
+          # the 3.0.0 metadata of the original build output.
+          python3 tools/make_image.py pybricks/bricks/cityhub/build/firmware.zip out
 
       - uses: actions/upload-artifact@v4
         with:
