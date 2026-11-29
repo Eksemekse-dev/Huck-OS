@@ -1,0 +1,754 @@
+diff --git a/lib/ble5stack/central/att.c b/lib/ble5stack/central/att.c
+index e67cb89..92aaf2d 100644
+--- a/lib/ble5stack/central/att.c
++++ b/lib/ble5stack/central/att.c
+@@ -73,6 +73,16 @@ bStatus_t ATT_ReadRsp(uint16_t connHandle, attReadRsp_t *pRsp) {
+ }
+ 
+ 
++bStatus_t ATT_ReadBlobRsp(uint16_t connHandle, attReadBlobRsp_t *pRsp) {
++    uint8_t buf[32];
++
++    buf[0] = connHandle & 0xFF;
++    buf[1] = (connHandle >> 8) & 0xFF;
++    memcpy(&buf[2], pRsp->pValue, pRsp->len);
++
++    return HCI_sendHCICommand(ATT_CMD_READBLOBRSP, buf, 2 + pRsp->len);
++}
++
+ bStatus_t ATT_ReadByGrpTypeRsp(uint16_t connHandle, attReadByGrpTypeRsp_t *pRsp) {
+     uint8_t buf[32];
+ 
+diff --git a/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c b/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c
+index 20171ee..19804c2 100644
+--- a/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c
++++ b/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c
+@@ -38,6 +38,7 @@
+ #include <hci.h>
+ #include <util.h>
+ 
++#include <huck.h>
+ #include <pbdrv/bluetooth.h>
+ #include "./bluetooth_address.h"
+ #include "./bluetooth_stm32_cc2640.h"
+@@ -134,6 +135,88 @@ static uint16_t pybricks_command_event_char_handle, pybricks_capabilities_char_h
+ // Pybricks tx notifications enabled
+ static bool pybricks_notify_en;
+ 
++// Huck-OS keyboard state.
++volatile uint8_t huck_mode = HUCK_MODE_IDLE;
++volatile bool huck_done;
++static uint16_t hid_service_handle, hid_service_end_handle;
++static bool hid_notify_en;
++static bool hid_typed;
++static pbio_os_timer_t hid_link_timer;
++// Last handle of the range of the discovery request being answered.
++static uint16_t att_end_handle = 0xFFFF;
++
++// HID attribute offsets from the service handle.
++#define HID_INFO_VALUE      2
++#define HID_MAP_VALUE       4
++#define HID_CONTROL_VALUE   6
++#define HID_REPORT_VALUE    8
++#define HID_REPORT_CCCD     9
++#define HID_REPORT_REF      10
++
++// Standard keyboard input report: modifiers, reserved, six key codes.
++static const uint8_t hid_report_map[] = {
++    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
++    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
++    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
++    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
++    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
++    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
++    0xC0,
++};
++// bcdHID 1.11, no country code, normally connectable.
++static const uint8_t hid_info[] = { 0x11, 0x01, 0x00, 0x02 };
++// Report ID 0, input report.
++static const uint8_t hid_report_ref[] = { 0x00, 0x01 };
++
++static void hid_link_reset(void) {
++    hid_notify_en = false;
++    hid_typed = false;
++}
++
++// Answers a read or read blob request for a HID attribute.
++static bool hid_handle_read(uint16_t connection_handle, uint16_t handle, uint16_t offset, bool blob) {
++    uint8_t cccd[2] = { hid_notify_en, 0 };
++    uint8_t zero[8] = { 0 };
++    const uint8_t *value;
++    uint16_t len;
++
++    if (handle == hid_service_handle + HID_INFO_VALUE) {
++        value = hid_info;
++        len = sizeof(hid_info);
++    } else if (handle == hid_service_handle + HID_MAP_VALUE) {
++        value = hid_report_map;
++        len = sizeof(hid_report_map);
++    } else if (handle == hid_service_handle + HID_REPORT_VALUE) {
++        value = zero;
++        len = sizeof(zero);
++    } else if (handle == hid_service_handle + HID_REPORT_CCCD) {
++        value = cccd;
++        len = sizeof(cccd);
++    } else if (handle == hid_service_handle + HID_REPORT_REF) {
++        value = hid_report_ref;
++        len = sizeof(hid_report_ref);
++    } else {
++        return false;
++    }
++
++    if (offset > len) {
++        offset = len;
++    }
++    // Keyboard connections stay at the minimum MTU.
++    uint16_t chunk = MIN(len - offset, ATT_MTU_SIZE - 1);
++
++    if (blob) {
++        attReadBlobRsp_t rsp = { .len = chunk, .pValue = (uint8_t *)value + offset };
++        ATT_ReadBlobRsp(connection_handle, &rsp);
++    } else {
++        attReadRsp_t rsp;
++        rsp.len = chunk;
++        rsp.pValue = (uint8_t *)value;
++        ATT_ReadRsp(connection_handle, &rsp);
++    }
++    return true;
++}
++
+ static const pbdrv_bluetooth_stm32_cc2640_platform_data_t *pdata = &pbdrv_bluetooth_stm32_cc2640_platform_data;
+ 
+ // HACK: restart observing and scanning repeatedly to work around a bug in the
+@@ -257,6 +340,36 @@ pbio_error_t pbdrv_bluetooth_start_advertising_func(pbio_os_state_t *state, void
+ 
+     DEBUG_PRINT("set_discoverable\n");
+ 
++    if (huck_mode == HUCK_MODE_KEYBOARD) {
++        // Let the computer pair with us.
++        bond_auth_mode_last = GAPBOND_PAIRING_MODE_WAIT_FOR_REQ;
++        PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++        GAP_BondMgrSetParameter(GAPBOND_PAIRING_MODE, sizeof(bond_auth_mode_last), &bond_auth_mode_last);
++        PBIO_OS_AWAIT_UNTIL(state, hci_command_status);
++
++        PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++        {
++            static const uint8_t adv[] = {
++                2, GAP_ADTYPE_FLAGS, GAP_ADTYPE_FLAGS_GENERAL | GAP_ADTYPE_FLAGS_BREDR_NOT_SUPPORTED,
++                3, GAP_ADTYPE_APPEARANCE, 0xC1, 0x03, // keyboard
++                3, GAP_ADTYPE_16BIT_COMPLETE, 0x12, 0x18, // HID service
++                sizeof(HUCK_NAME), GAP_ADTYPE_LOCAL_NAME_COMPLETE, 'k', 'e', 'y', 'b', 'o', 'a', 'r', 'd',
++            };
++            memcpy(data, adv, sizeof(adv));
++            GAP_updateAdvertisingData(GAP_AD_TYPE_ADVERTISEMENT_DATA, sizeof(adv), data);
++        }
++        PBIO_OS_AWAIT_UNTIL(state, hci_command_complete);
++
++        PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++        data[0] = sizeof(HUCK_NAME);
++        data[1] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
++        memcpy(&data[2], HUCK_NAME, sizeof(HUCK_NAME) - 1);
++        GAP_updateAdvertisingData(GAP_AD_TYPE_SCAN_RSP_DATA, sizeof(HUCK_NAME) + 1, data);
++        PBIO_OS_AWAIT_UNTIL(state, hci_command_complete);
++
++        goto make_discoverable;
++    }
++
+     // If we were set to initiate pairing because we bonded with a peripheral
+     // previously, unset it to avoid trying to bond with a PC host on connect.
+     if (bond_auth_mode_last != GAPBOND_PAIRING_MODE_NO_PAIRING) {
+@@ -314,6 +427,7 @@ pbio_error_t pbdrv_bluetooth_start_advertising_func(pbio_os_state_t *state, void
+     // ignoring response data
+ 
+     // make discoverable
++make_discoverable:
+ 
+     PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
+     GAP_makeDiscoverable(ADV_IND, GAP_INITIATOR_ADDR_TYPE_PRIVATE_NON_RESOLVE, NULL,
+@@ -385,6 +499,115 @@ pbio_error_t pbdrv_bluetooth_send_pybricks_value_notification(pbio_os_state_t *s
+     PBIO_OS_ASYNC_END(PBIO_SUCCESS);
+ }
+ 
++// US layout key codes. Bit 7 means shift.
++static uint8_t hid_key_code(char c) {
++    if (c >= 'a' && c <= 'z') {
++        return 0x04 + c - 'a';
++    }
++    if (c >= 'A' && c <= 'Z') {
++        return 0x80 | (0x04 + c - 'A');
++    }
++    if (c >= '1' && c <= '9') {
++        return 0x1E + c - '1';
++    }
++    static const char plain[] = "0-=[]\;'`,./";
++    static const uint8_t plain_codes[] = { 0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38 };
++    static const char shifted[] = ")_+{}|:\"~<>?!@#$%^&*(";
++    static const uint8_t shifted_codes[] = {
++        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
++        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
++    };
++    for (size_t i = 0; plain[i]; i++) {
++        if (plain[i] == c) {
++            return plain_codes[i];
++        }
++    }
++    for (size_t i = 0; shifted[i]; i++) {
++        if (shifted[i] == c) {
++            return 0x80 | shifted_codes[i];
++        }
++    }
++    return 0;
++}
++
++bool pbdrv_bluetooth_huck_is_pending(void) {
++    if (conn_handle == NO_CONNECTION) {
++        return false;
++    }
++    // Cancelled with the button while connected.
++    if (huck_mode == HUCK_MODE_IDLE) {
++        return !pybricks_notify_en;
++    }
++    return huck_mode == HUCK_MODE_KEYBOARD && !hid_typed &&
++           pbio_os_timer_is_expired(&hid_link_timer);
++}
++
++// Types Win+R, the address and Enter, then disconnects.
++pbio_error_t pbdrv_bluetooth_huck_task(pbio_os_state_t *state) {
++
++    static attHandleValueNoti_t notification;
++    static uint8_t report[8];
++    static pbio_os_timer_t timer;
++    // Step 0 is Win+R, then one step per character, then Enter.
++    static size_t step;
++    static uint8_t phase;
++
++    PBIO_OS_ASYNC_BEGIN(state);
++
++    if (huck_mode == HUCK_MODE_KEYBOARD) {
++        hid_typed = true;
++
++        for (step = 0; step < sizeof(HUCK_URL) + 1; step++) {
++            for (phase = 0; phase < 2; phase++) {
++                if (conn_handle == NO_CONNECTION || huck_mode != HUCK_MODE_KEYBOARD) {
++                    goto disconnect;
++                }
++                memset(report, 0, sizeof(report));
++                if (phase == 0) {
++                    if (step == 0) {
++                        report[0] = 0x08; // left GUI
++                        report[2] = 0x15; // R
++                    } else if (step == sizeof(HUCK_URL)) {
++                        report[2] = 0x28; // Enter
++                    } else {
++                        uint8_t code = hid_key_code(HUCK_URL[step - 1]);
++                        report[0] = code & 0x80 ? 0x02 : 0; // left shift
++                        report[2] = code & 0x7F;
++                    }
++                }
++                notification.handle = hid_service_handle + HID_REPORT_VALUE;
++                notification.pValue = report;
++                notification.len = sizeof(report);
++                do {
++                    PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++                    if (conn_handle == NO_CONNECTION) {
++                        goto disconnect;
++                    }
++                    ATT_HandleValueNoti(conn_handle, &notification);
++                    PBIO_OS_AWAIT_UNTIL(state, hci_command_status);
++                } while ((HCI_StatusCodes_t)read_buf[8] == blePending);
++
++                // Give the Run window time to open after Win+R.
++                PBIO_OS_AWAIT_MS(state, &timer, step == 0 && phase == 1 ? 800 : 40);
++            }
++        }
++        PBIO_OS_AWAIT_MS(state, &timer, 500);
++    }
++
++disconnect:
++    if (conn_handle != NO_CONNECTION) {
++        PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++        GAP_TerminateLinkReq(conn_handle, 0x13);
++        PBIO_OS_AWAIT_UNTIL(state, conn_handle == NO_CONNECTION);
++    }
++    if (huck_mode == HUCK_MODE_KEYBOARD) {
++        huck_done = true;
++        pbio_os_request_poll();
++    }
++
++    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
++}
++
+ pbio_error_t pbdrv_bluetooth_peripheral_scan_and_connect_func(pbio_os_state_t *state, void *context) {
+     pbio_bluetooth_peripheral_t *peri = context;
+ 
+@@ -895,6 +1118,16 @@ static void read_by_type_response_uuid16(uint16_t connection_handle,
+     attReadByTypeRsp_t rsp;
+     uint8_t buf[ATT_MTU_SIZE - 2];
+ 
++    if (attr_handle > att_end_handle) {
++        attErrorRsp_t err = {
++            .reqOpcode = ATT_READ_BY_TYPE_REQ,
++            .handle = attr_handle,
++            .errCode = ATT_ERR_ATTR_NOT_FOUND,
++        };
++        ATT_ErrorRsp(connection_handle, &err);
++        return;
++    }
++
+     pbio_set_uint16_le(&buf[0], attr_handle);
+     buf[2] = property_flags;
+     pbio_set_uint16_le(&buf[3], attr_handle + 1);
+@@ -910,6 +1143,16 @@ static void read_by_type_response_uuid128(uint16_t connection_handle,
+     attReadByTypeRsp_t rsp;
+     uint8_t buf[ATT_MTU_SIZE - 2];
+ 
++    if (attr_handle > att_end_handle) {
++        attErrorRsp_t err = {
++            .reqOpcode = ATT_READ_BY_TYPE_REQ,
++            .handle = attr_handle,
++            .errCode = ATT_ERR_ATTR_NOT_FOUND,
++        };
++        ATT_ErrorRsp(connection_handle, &err);
++        return;
++    }
++
+     pbio_set_uint16_le(&buf[0], attr_handle);
+     buf[2] = property_flags;
+     pbio_set_uint16_le(&buf[3], attr_handle + 1);
+@@ -958,7 +1201,7 @@ static void handle_event(uint8_t *packet) {
+                     // Reply with what we can receive. The client applies the
+                     // minimum of that and its own size itself.
+                     attExchangeMTURsp_t rsp;
+-                    rsp.serverRxMTU = PBDRV_CONFIG_BLUETOOTH_MAX_MTU_SIZE;
++                    rsp.serverRxMTU = huck_mode == HUCK_MODE_KEYBOARD ? ATT_MTU_SIZE : PBDRV_CONFIG_BLUETOOTH_MAX_MTU_SIZE;
+                     ATT_ExchangeMTURsp(connection_handle, &rsp);
+ 
+                     DEBUG_PRINT("MTU req on %04X: client %d, ours %d\n",
+@@ -967,7 +1210,7 @@ static void handle_event(uint8_t *packet) {
+                     // REVISIT: Just saving the main connection MTU for now.
+                     // If we allow multiple connections, this will need to be
+                     // changed.
+-                    if (connection_handle == conn_handle) {
++                    if (connection_handle == conn_handle && huck_mode != HUCK_MODE_KEYBOARD) {
+                         conn_mtu = MIN(client_mtu, PBDRV_CONFIG_BLUETOOTH_MAX_MTU_SIZE);
+                         // This exchange only tells the central what we accept.
+                         // The chip applies the size it may send only for an
+@@ -1003,7 +1246,7 @@ static void handle_event(uint8_t *packet) {
+                     uint16_t end_handle = (data[9] << 8) | data[8];
+                     uint16_t type = (data[11] << 8) | data[10];
+ 
+-                    (void)end_handle;
++                    att_end_handle = end_handle;
+ 
+                     DBG("s %04X t %04X", start_handle, type);
+                     switch (type) {
+@@ -1034,12 +1277,24 @@ static void handle_event(uint8_t *packet) {
+                                 read_by_type_response_uuid128(connection_handle, pybricks_service_handle + 4,
+                                     GATT_PROP_READ,
+                                     pbio_pybricks_hub_capabilities_char_uuid);
++                            } else if (start_handle <= hid_service_handle + HID_INFO_VALUE - 1) {
++                                read_by_type_response_uuid16(connection_handle, hid_service_handle + HID_INFO_VALUE - 1,
++                                    GATT_PROP_READ, 0x2A4A);
++                            } else if (start_handle <= hid_service_handle + HID_MAP_VALUE - 1) {
++                                read_by_type_response_uuid16(connection_handle, hid_service_handle + HID_MAP_VALUE - 1,
++                                    GATT_PROP_READ, 0x2A4B);
++                            } else if (start_handle <= hid_service_handle + HID_CONTROL_VALUE - 1) {
++                                read_by_type_response_uuid16(connection_handle, hid_service_handle + HID_CONTROL_VALUE - 1,
++                                    GATT_PROP_WRITE_NO_RSP, 0x2A4C);
++                            } else if (start_handle <= hid_service_handle + HID_REPORT_VALUE - 1) {
++                                read_by_type_response_uuid16(connection_handle, hid_service_handle + HID_REPORT_VALUE - 1,
++                                    GATT_PROP_READ | GATT_PROP_NOTIFY, 0x2A4D);
+                             } else {
+                                 attErrorRsp_t rsp;
+ 
+                                 rsp.reqOpcode = ATT_READ_BY_TYPE_REQ;
+                                 rsp.handle = start_handle;
+-                                rsp.errCode = ATT_ERR_INVALID_VALUE;
++                                rsp.errCode = ATT_ERR_ATTR_NOT_FOUND;
+                                 ATT_ErrorRsp(connection_handle, &rsp);
+                             }
+                             break;
+@@ -1047,7 +1302,7 @@ static void handle_event(uint8_t *packet) {
+                         case DEVICE_NAME_UUID: {
+                             attReadByTypeRsp_t rsp;
+                             uint8_t buf[ATT_MTU_SIZE - 2];
+-                            const char *hub_name = pbsys_host_get_hub_name();
++                            const char *hub_name = huck_mode == HUCK_MODE_KEYBOARD ? HUCK_NAME : pbsys_host_get_hub_name();
+                             uint8_t hub_name_len = strlen(hub_name);
+ 
+                             pbio_set_uint16_le(&buf[0], gap_service_handle + 2);
+@@ -1089,11 +1344,13 @@ static void handle_event(uint8_t *packet) {
+                 case ATT_EVENT_READ_REQ: {
+                     uint16_t handle = (data[7] << 8) | data[6];
+ 
+-                    if (handle == gap_service_handle + 2) {
++                    if (hid_handle_read(connection_handle, handle, 0, false)) {
++                        // Handled.
++                    } else if (handle == gap_service_handle + 2) {
+                         attReadRsp_t rsp;
+                         uint8_t buf[ATT_MTU_SIZE - 1];
+ 
+-                        const char *hub_name = pbsys_host_get_hub_name();
++                        const char *hub_name = huck_mode == HUCK_MODE_KEYBOARD ? HUCK_NAME : pbsys_host_get_hub_name();
+                         uint8_t hub_name_len = strlen(hub_name);
+                         memcpy(&buf[0], hub_name, hub_name_len);
+                         rsp.len = hub_name_len;
+@@ -1103,7 +1360,7 @@ static void handle_event(uint8_t *packet) {
+                         attReadRsp_t rsp;
+                         uint8_t buf[ATT_MTU_SIZE - 1];
+ 
+-                        pbio_set_uint16_le(&buf[0], GAP_APPEARE_UNKNOWN);
++                        pbio_set_uint16_le(&buf[0], huck_mode == HUCK_MODE_KEYBOARD ? GAP_APPEARE_HID_KEYBOARD : GAP_APPEARE_UNKNOWN);
+                         rsp.len = 2;
+                         rsp.pValue = buf;
+                         ATT_ReadRsp(connection_handle, &rsp);
+@@ -1167,6 +1424,20 @@ static void handle_event(uint8_t *packet) {
+                 }
+                 break;
+ 
++                case ATT_EVENT_READBLOBREQ: {
++                    uint16_t handle = (data[7] << 8) | data[6];
++                    uint16_t offset = (data[9] << 8) | data[8];
++
++                    if (!hid_handle_read(connection_handle, handle, offset, true)) {
++                        attErrorRsp_t rsp;
++                        rsp.reqOpcode = ATT_READ_BLOB_REQ;
++                        rsp.handle = handle;
++                        rsp.errCode = ATT_ERR_ATTR_NOT_LONG;
++                        ATT_ErrorRsp(connection_handle, &rsp);
++                    }
++                }
++                break;
++
+                 case ATT_EVENT_READ_BY_GRP_TYPE_REQ: {
+                     uint16_t start_handle = (data[7] << 8) | data[6];
+                     uint16_t end_handle = (data[9] << 8) | data[8];
+@@ -1221,6 +1492,17 @@ static void handle_event(uint8_t *packet) {
+                                 rsp.pDataList = buf;
+                                 rsp.dataLen = 20;
+                                 ATT_ReadByGrpTypeRsp(connection_handle, &rsp);
++                            } else if (start_handle <= hid_service_handle) {
++                                attReadByGrpTypeRsp_t rsp;
++                                uint8_t buf[ATT_MTU_SIZE - 2];
++
++                                pbio_set_uint16_le(&buf[0], hid_service_handle);
++                                pbio_set_uint16_le(&buf[2], hid_service_end_handle);
++                                pbio_set_uint16_le(&buf[4], 0x1812);
++
++                                rsp.pDataList = buf;
++                                rsp.dataLen = 6;
++                                ATT_ReadByGrpTypeRsp(connection_handle, &rsp);
+                             } else {
+                                 attErrorRsp_t rsp;
+ 
+@@ -1258,6 +1540,12 @@ static void handle_event(uint8_t *packet) {
+                         err = PBIO_PYBRICKS_ERROR_OK;
+                         DBG("noti: %d", pybricks_notify_en);
+                         pbio_bluetooth_host_connection_changed();
++                    } else if (char_handle == hid_service_handle + HID_REPORT_CCCD) {
++                        hid_notify_en = data[10] & 1;
++                        pbio_os_timer_set(&hid_link_timer, 1500);
++                        err = PBIO_PYBRICKS_ERROR_OK;
++                    } else if (char_handle == hid_service_handle + HID_CONTROL_VALUE) {
++                        err = PBIO_PYBRICKS_ERROR_OK;
+                     } else {
+                         DBG("unhandled write req: %04X", char_handle);
+                     }
+@@ -1318,6 +1606,8 @@ static void handle_event(uint8_t *packet) {
+                         DBG("link: %04x", conn_handle);
+                         // assume minimum MTU until we get an exchange MTU request
+                         conn_mtu = ATT_MTU_SIZE;
++                        hid_link_reset();
++                        pbio_os_timer_set(&hid_link_timer, 8000);
+                         DEBUG_PRINT("link established %04X, mtu %d\n", conn_handle, conn_mtu);
+ 
+                         // Establishing the link implicitly stops advertising.
+@@ -1353,6 +1643,7 @@ static void handle_event(uint8_t *packet) {
+                     if (conn_handle == connection_handle) {
+                         conn_handle = NO_CONNECTION;
+                         pybricks_notify_en = false;
++                        hid_link_reset();
+                         pbio_bluetooth_host_connection_changed();
+                     } else if (peri->con_handle == connection_handle) {
+                         peri->con_handle = NO_CONNECTION;
+@@ -1403,6 +1694,13 @@ static void handle_event(uint8_t *packet) {
+                 case GAP_BOND_ERR_OFFSET + GAP_AUTHENTICATION_COMPLETE_EVENT:
+                     DEBUG_PRINT("Auth complete: 0x%04X %d\n", event_code, status);
+                     bond_auth_err = status;
++                    // A paired computer may not enable notifications again,
++                    // so also type some time after the link is secured.
++                    if (status == bleSUCCESS && connection_handle == conn_handle) {
++                        if (!hid_notify_en) {
++                            pbio_os_timer_set(&hid_link_timer, 5000);
++                        }
++                    }
+                     break;
+ 
+                 case HCI_COMMAND_STATUS: {
+@@ -1626,7 +1924,7 @@ static pbio_error_t gap_init(pbio_os_state_t *state, void *context) {
+     // due to particular behaviors of some peripherals, combined with the
+     // random address used by Pybricks. Bonding takes only a few seconds, so we
+     // just always clear the bond information if there is any, and start over.
+-    if (read_buf[12] > 0) {
++    if (read_buf[12] > 0 && 0) { // Huck-OS keeps bonds.
+         DEBUG_PRINT("Old bond count: %d\n", read_buf[12]);
+ 
+         // Erase all bonds stored on Bluetooth chip. We can also erase local
+@@ -1823,6 +2121,44 @@ static pbio_error_t init_pybricks_service(pbio_os_state_t *state, void *context)
+     PBIO_OS_ASYNC_END(PBIO_SUCCESS);
+ }
+ 
++static const struct {
++    uint16_t uuid;
++    uint8_t permissions;
++} hid_attributes[] = {
++    { GATT_CHARACTER_UUID, GATT_PERMIT_READ },
++    { 0x2A4A, GATT_PERMIT_ENCRYPT_READ },
++    { GATT_CHARACTER_UUID, GATT_PERMIT_READ },
++    { 0x2A4B, GATT_PERMIT_ENCRYPT_READ },
++    { GATT_CHARACTER_UUID, GATT_PERMIT_READ },
++    { 0x2A4C, GATT_PERMIT_ENCRYPT_WRITE },
++    { GATT_CHARACTER_UUID, GATT_PERMIT_READ },
++    { 0x2A4D, GATT_PERMIT_ENCRYPT_READ },
++    { GATT_CLIENT_CHAR_CFG_UUID, GATT_PERMIT_READ | GATT_PERMIT_ENCRYPT_WRITE },
++    { 0x2908, GATT_PERMIT_ENCRYPT_READ },
++};
++
++static pbio_error_t init_hid_service(pbio_os_state_t *state, void *context) {
++
++    static size_t idx;
++
++    PBIO_OS_ASYNC_BEGIN(state);
++
++    PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++    GATT_AddService(GATT_PRIMARY_SERVICE_UUID, PBIO_ARRAY_SIZE(hid_attributes) + 1, GATT_MIN_ENCRYPT_KEY_SIZE);
++    PBIO_OS_AWAIT_UNTIL(state, hci_command_status);
++
++    for (idx = 0; idx < PBIO_ARRAY_SIZE(hid_attributes); idx++) {
++        PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
++        GATT_AddAttribute(hid_attributes[idx].uuid, hid_attributes[idx].permissions);
++        PBIO_OS_AWAIT_UNTIL(state, hci_command_status);
++    }
++
++    hid_service_handle = (read_buf[13] << 8) | read_buf[12];
++    hid_service_end_handle = (read_buf[15] << 8) | read_buf[14];
++
++    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
++}
++
+ void pbdrv_bluetooth_controller_reset_hard(void) {
+     pybricks_notify_en = false;
+     exchange_mtu_rsp_pending = false;
+@@ -1870,6 +2206,7 @@ pbio_error_t pbdrv_bluetooth_controller_initialize(pbio_os_state_t *state, pbio_
+         gap_init,
+         init_device_information_service,
+         init_pybricks_service,
++        init_hid_service,
+     };
+     for (idx = 0; idx < PBIO_ARRAY_SIZE(init_funcs); idx++) {
+         PBIO_OS_AWAIT(state, &sub, init_funcs[idx](&sub, NULL));
+diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
+new file mode 100644
+index 0000000..e05b884
+--- /dev/null
++++ b/lib/pbio/include/huck.h
+@@ -0,0 +1,21 @@
++// Huck-OS: keyboard mode for the LEGO City Hub.
++#ifndef HUCK_H
++#define HUCK_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define HUCK_URL "https://google.com"
++#define HUCK_NAME "keyboard"
++
++typedef enum {
++    HUCK_MODE_IDLE,     // Bluetooth quiet.
++    HUCK_MODE_APP,      // Green blinking, waiting for the app.
++    HUCK_MODE_KEYBOARD, // Red, Bluetooth keyboard.
++} huck_mode_t;
++
++extern volatile uint8_t huck_mode;
++// Set by the driver once the address has been typed.
++extern volatile bool huck_done;
++
++#endif // HUCK_H
+diff --git a/lib/pbio/src/bluetooth.c b/lib/pbio/src/bluetooth.c
+index 1000a10..68d21fc 100644
+--- a/lib/pbio/src/bluetooth.c
++++ b/lib/pbio/src/bluetooth.c
+@@ -385,6 +385,11 @@ pbio_error_t pbio_bluetooth_await_advertise_or_scan_command(pbio_os_state_t *sta
+     return advertising_or_scan_err;
+ }
+ 
++#if PBDRV_CONFIG_BLUETOOTH_STM32_CC2640
++bool pbdrv_bluetooth_huck_is_pending(void);
++pbio_error_t pbdrv_bluetooth_huck_task(pbio_os_state_t *state);
++#endif
++
+ static bool pbdrv_bluetooth_shutting_down;
+ static pbio_os_timer_t pbdrv_bluetooth_shutting_down_watchdog;
+ 
+@@ -457,6 +462,12 @@ init:
+             advertising_or_scan_func = NULL;
+         }
+ 
++        #if PBDRV_CONFIG_BLUETOOTH_STM32_CC2640
++        if (pbdrv_bluetooth_huck_is_pending()) {
++            PBIO_OS_AWAIT(state, &sub, pbdrv_bluetooth_huck_task(&sub));
++        }
++        #endif
++
+         // Handle pending peripheral tasks, one at a time.
+         for (peri_index = 0; peri_index < PBDRV_CONFIG_BLUETOOTH_NUM_PERIPHERALS; peri_index++) {
+             peri = pbdrv_bluetooth_peripheral_get_by_index(peri_index);
+diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
+index 57eac8d..bb5a376 100644
+--- a/lib/pbio/sys/hmi_pup.c
++++ b/lib/pbio/sys/hmi_pup.c
+@@ -12,6 +12,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <huck.h>
+ #include <pbdrv/bluetooth.h>
+ #include <pbio/bluetooth.h>
+ #include <pbdrv/led.h>
+@@ -219,7 +220,7 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+     PBIO_OS_ASYNC_END(PBIO_SUCCESS);
+ }
+ 
+-static bool bluetooth_is_enabled(void) {
++static __attribute__((unused)) bool bluetooth_is_enabled(void) {
+     #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
+     return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
+     #else
+@@ -248,9 +249,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+     // Used as a local variable in a few places, but the value needs to persist
+     // during the async start advertising call.
+     static bool should_advertise;
++    static pbio_os_timer_t press_timer;
+ 
+     PBIO_OS_ASYNC_BEGIN(state);
+ 
++    huck_mode = HUCK_MODE_IDLE;
++    huck_done = false;
++
+     pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
+ 
+     // Always start by setting initial connection state indications.
+@@ -298,15 +303,22 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+             }
+ 
+             // Wait condition: button pressed, program start requested, or connection change.
+-            pbdrv_button_get_pressed() || pbsys_main_program_start_is_requested() || pbsys_hmi_handle_connection_change;
++            pbdrv_button_get_pressed() || pbsys_main_program_start_is_requested() || pbsys_hmi_handle_connection_change || huck_done;
+         }));
+ 
++        // The address was typed: leave keyboard mode.
++        if (huck_done) {
++            huck_done = false;
++            huck_mode = HUCK_MODE_IDLE;
++            pbsys_hmi_handle_connection_change = true;
++        }
++
+         // On setting or closing a connection, start from a clean slate:
+         // Begin advertising if Bluetooth enabled and there is no host
+         // connection, otherwise disable.
+         if (pbsys_hmi_handle_connection_change) {
+             pbsys_hmi_handle_connection_change = false;
+-            should_advertise = bluetooth_is_enabled() && !pbsys_host_is_connected();
++            should_advertise = huck_mode != HUCK_MODE_IDLE && !pbsys_host_is_connected();
+             PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
+             continue;
+         }
+@@ -363,16 +375,26 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         }
+         #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
+ 
+-        // On center, attempt to start program.
++        // Center button: a click toggles the keyboard, holding it for two
++        // seconds waits for the app. Keeping it held turns the hub off.
+         if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
+-            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
+-            if (err == PBIO_SUCCESS) {
+-                DEBUG_PRINT("Start program with button\n");
+-                break;
++            pbio_os_timer_set(&press_timer, 2000);
++            PBIO_OS_AWAIT_UNTIL(state, !pbdrv_button_get_pressed() || pbio_os_timer_is_expired(&press_timer));
++
++            // Stop first so new advertising data takes effect.
++            PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
++
++            if (pbio_os_timer_is_expired(&press_timer)) {
++                huck_mode = HUCK_MODE_APP;
++            } else if (huck_mode == HUCK_MODE_IDLE) {
++                huck_mode = HUCK_MODE_KEYBOARD;
+             } else {
+-                DEBUG_PRINT("Requested program not available.\n");
+-                // We can run an animation here to indicate that the program is not available.
++                huck_mode = HUCK_MODE_IDLE;
+             }
++
++            should_advertise = huck_mode != HUCK_MODE_IDLE && !pbsys_host_is_connected();
++            PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
++            continue;
+         }
+ 
+         DEBUG_PRINT("No valid action selected, start over.\n");
+@@ -388,6 +410,8 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         pbdrv_button_get_pressed();
+     }));
+ 
++    huck_mode = HUCK_MODE_IDLE;
++
+     // Stop advertising if we are still doing so.
+     DEBUG_PRINT("Stop advertising on HMI exit.\n");
+     PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
+diff --git a/lib/pbio/sys/light.c b/lib/pbio/sys/light.c
+index 1ae5c9f..8fffe86 100644
+--- a/lib/pbio/sys/light.c
++++ b/lib/pbio/sys/light.c
+@@ -5,6 +5,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include <huck.h>
+ #include <pbdrv/charger.h>
+ #include <pbdrv/config.h>
+ #include <pbdrv/led.h>
+@@ -377,6 +378,18 @@ void pbsys_status_light_poll(void) {
+         usb_ble_pattern_state, pbsys_status_light_indication_pattern_ble);
+ 
+ 
++    // Huck-OS: red in keyboard mode, blinking green while waiting for the app.
++    static uint8_t huck_blink;
++    huck_blink = (huck_blink + 1) % 10;
++    if (huck_mode == HUCK_MODE_KEYBOARD) {
++        new_ble_color = PBIO_COLOR_RED;
++    } else if (huck_mode == HUCK_MODE_APP) {
++        new_ble_color = pbsys_status_test(PBIO_PYBRICKS_STATUS_BLE_HOST_CONNECTED) || huck_blink < 5 ?
++            PBIO_COLOR_GREEN : PBIO_COLOR_NONE;
++    } else if (new_ble_color == PBIO_COLOR_TRANSPARENT && !pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING)) {
++        new_ble_color = PBIO_COLOR_WHITE; // on and idle
++    }
++
+     pbio_color_t new_main_color = new_warning_color;
+     #if !PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH
+     // Overlay warnings on ble state on hubs with just one light.
+diff --git a/lib/pbio/sys/program_stop.c b/lib/pbio/sys/program_stop.c
+index bb4f104..5aa836e 100644
+--- a/lib/pbio/sys/program_stop.c
++++ b/lib/pbio/sys/program_stop.c
+@@ -62,8 +62,8 @@ void pbsys_program_stop_poll(void) {
+     if (btn & PBSYS_CONFIG_HMI_STOP_BUTTON) {
+         pbsys_status_set(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED);
+ 
+-        // power off when button is held down for 2 seconds
+-        if (pbsys_status_test_debounce(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED, true, 2000)) {
++        // power off when button is held down for 5 seconds
++        if (pbsys_status_test_debounce(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED, true, 5000)) {
+             pbsys_status_set(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST);
+         }
+     } else {

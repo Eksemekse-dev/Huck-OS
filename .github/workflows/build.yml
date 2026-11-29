@@ -1,0 +1,47 @@
+name: Build City Hub firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  # Pybricks commit the patch was written against.
+  PYBRICKS_REF: 922d142e85f946dbff0a08a6d2bb91095bfe7662
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Pybricks and apply the Huck-OS patch
+        run: |
+          git init pybricks
+          cd pybricks
+          git remote add origin https://github.com/pybricks/pybricks-micropython
+          git fetch --depth 1 origin "$PYBRICKS_REF"
+          git checkout FETCH_HEAD
+          git apply ../patches/cityhub-keyboard.patch
+          git submodule update --init --depth 1 micropython
+          git -C micropython submodule update --init --depth 1 lib/micropython-lib lib/stm32lib lib/CMSIS_6
+
+      - name: Install cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Build
+        working-directory: pybricks
+        run: |
+          export MICROPY_GIT_TAG="huck-os-${{ github.run_number }}"
+          export MICROPY_GIT_HASH="$(echo ${{ github.sha }} | cut -c1-8)"
+          make -j2 -C micropython/mpy-cross
+          uv sync --locked --only-group build
+          uv run --no-sync make -j2 -C bricks/cityhub
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: huck-os-cityhub-firmware
+          path: pybricks/bricks/cityhub/build/firmware.zip
