@@ -40,7 +40,7 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     @Published var lastResult: UInt8 = 0
     @Published var lastSlot = 0
     @Published var busy = false
-    @Published var maxScriptBytes = 383
+    @Published var maxScriptBytes = 2047
     @Published var typingSpeedMs: Int = 12
     @Published var keyHoldMs: Int = 4
 

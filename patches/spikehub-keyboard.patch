@@ -868,7 +868,7 @@ index 0000000..5b91ecd
 +
 +#define HUCK_NAME           "keyboard"
 +#define HUCK_NUM_SLOTS      5
-+#define HUCK_SLOT_MAX       384
++#define HUCK_SLOT_MAX       2048
 +#define HUCK_MAGIC          0x4B435548u // "HUCK"
 +#define HUCK_DEFAULT_CHAR_DELAY 12
 +#define HUCK_DEFAULT_HOLD_MS    4
