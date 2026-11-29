@@ -10,6 +10,208 @@ index d737e3b..b950c3e 100644
  	usbd_pybricks.c \
  	)
  
+diff --git a/bricks/_common/sources.mk b/bricks/_common/sources.mk
+index 40f03ee..01d4627 100644
+--- a/bricks/_common/sources.mk
++++ b/bricks/_common/sources.mk
+@@ -265,6 +265,7 @@ PBIO_SRC_C = $(addprefix lib/pbio/,\
+ 	sys/hmi_lcd_ui_nxt.c \
+ 	sys/hmi_none.c \
+ 	sys/hmi_pup.c \
++	sys/huck.c \
+ 	sys/hmi_virtual.c \
+ 	sys/host.c \
+ 	sys/light.c \
+diff --git a/lib/pbio/drv/bluetooth/pybricks_service.gatt b/lib/pbio/drv/bluetooth/pybricks_service.gatt
+index fc30a4f..e17a1da 100644
+--- a/lib/pbio/drv/bluetooth/pybricks_service.gatt
++++ b/lib/pbio/drv/bluetooth/pybricks_service.gatt
+@@ -13,3 +13,9 @@ CHARACTERISTIC,  C5F50002-8280-46DA-89F4-6D8051E4AEEF, NOTIFY | WRITE | DYNAMIC,
+ CHARACTERISTIC,  C5F50003-8280-46DA-89F4-6D8051E4AEEF, READ | DYNAMIC,
+ 
+ #import <nordic_spp_service.gatt>
++
++// HuckOS Flipper-style USB HID Payload Config Service
++PRIMARY_SERVICE, 8E3F0001-5A1C-4B7E-9D2A-48756B4F5300
++CHARACTERISTIC,  8E3F0002-5A1C-4B7E-9D2A-48756B4F5300, READ | WRITE | DYNAMIC,
++CHARACTERISTIC,  8E3F0003-5A1C-4B7E-9D2A-48756B4F5300, READ | WRITE | DYNAMIC,
++CHARACTERISTIC,  8E3F0004-5A1C-4B7E-9D2A-48756B4F5300, READ | WRITE | DYNAMIC,
+diff --git a/lib/pbio/drv/bluetooth/pybricks_service_server.c b/lib/pbio/drv/bluetooth/pybricks_service_server.c
+index 33703bc..d5d8190 100644
+--- a/lib/pbio/drv/bluetooth/pybricks_service_server.c
++++ b/lib/pbio/drv/bluetooth/pybricks_service_server.c
+@@ -51,7 +51,9 @@
+ 
+ #include <pbio/protocol.h>
+ 
++#include <huck.h>
+ #include <pbsys/host.h>
++#include <pbsys/status.h>
+ 
+ #include "btstack_defines.h"
+ #include "ble/att_db.h"
+@@ -63,6 +65,7 @@
+ #include "pybricks_service_server.h"
+ 
+ static att_service_handler_t pybricks_service;
++static att_service_handler_t huck_service;
+ static pybricks_characteristic_write_callback_t client_write_callback;
+ static pybricks_characteristic_configuration_callback_t client_configuration_callback;
+ 
+@@ -70,6 +73,26 @@ static uint16_t pybricks_command_event_value_handle;
+ static uint16_t pybricks_command_event_client_configuration_handle;
+ static uint16_t pybricks_command_event_client_configuration_value;
+ static uint16_t pybricks_hub_capabilities_value_handle;
++static uint16_t huck_status_value_handle;
++static uint16_t huck_control_value_handle;
++static uint16_t huck_payload_value_handle;
++
++static const uint8_t huck_service_uuid[] = {
++    0x8E, 0x3F, 0x00, 0x01, 0x5A, 0x1C, 0x4B, 0x7E,
++    0x9D, 0x2A, 0x48, 0x75, 0x6B, 0x4F, 0x53, 0x00,
++};
++static const uint8_t huck_status_char_uuid[] = {
++    0x8E, 0x3F, 0x00, 0x02, 0x5A, 0x1C, 0x4B, 0x7E,
++    0x9D, 0x2A, 0x48, 0x75, 0x6B, 0x4F, 0x53, 0x00,
++};
++static const uint8_t huck_control_char_uuid[] = {
++    0x8E, 0x3F, 0x00, 0x03, 0x5A, 0x1C, 0x4B, 0x7E,
++    0x9D, 0x2A, 0x48, 0x75, 0x6B, 0x4F, 0x53, 0x00,
++};
++static const uint8_t huck_payload_char_uuid[] = {
++    0x8E, 0x3F, 0x00, 0x04, 0x5A, 0x1C, 0x4B, 0x7E,
++    0x9D, 0x2A, 0x48, 0x75, 0x6B, 0x4F, 0x53, 0x00,
++};
+ 
+ // TODO: need a way to reset pybricks_command_event_client_configuration_value on disconnect
+ 
+@@ -113,6 +136,105 @@ static int pybricks_service_write_callback(hci_con_handle_t con_handle, uint16_t
+     return 0;
+ }
+ 
++
++static uint16_t huck_service_read_callback(hci_con_handle_t con_handle, uint16_t attribute_handle, uint16_t offset, uint8_t *buffer, uint16_t buffer_size) {
++    UNUSED(con_handle);
++    if (attribute_handle == huck_status_value_handle) {
++        uint8_t status[8] = {
++            (uint8_t)pbsys_status_get_selected_slot(),
++            huck_mode,
++            huck_usb_is_vbus_active() ? 1 : 0,
++            huck_last_result,
++            huck_last_slot,
++            HUCK_NUM_SLOTS,
++            (uint8_t)(HUCK_SLOT_MAX & 0xFF),
++            (uint8_t)((HUCK_SLOT_MAX >> 8) & 0xFF),
++        };
++        if (offset >= sizeof(status)) {
++            return 0;
++        }
++        if (buffer == NULL) {
++            return sizeof(status);
++        }
++        uint16_t avail = (uint16_t)(sizeof(status) - offset);
++        uint16_t copy_len = avail < buffer_size ? avail : buffer_size;
++        memcpy(buffer, status + offset, copy_len);
++        return copy_len;
++    }
++    if (attribute_handle == huck_control_value_handle) {
++        uint8_t ctrl[3] = {
++            huck_io_slot,
++            (uint8_t)pbsys_status_get_selected_slot(),
++            huck_mode,
++        };
++        if (offset >= sizeof(ctrl)) {
++            return 0;
++        }
++        if (buffer == NULL) {
++            return sizeof(ctrl);
++        }
++        uint16_t avail = (uint16_t)(sizeof(ctrl) - offset);
++        uint16_t copy_len = avail < buffer_size ? avail : buffer_size;
++        memcpy(buffer, ctrl + offset, copy_len);
++        return copy_len;
++    }
++    if (attribute_handle == huck_payload_value_handle) {
++        uint16_t total_len = 0;
++        const char *script = huck_store_get_script(huck_io_slot, &total_len);
++        if (offset > total_len) {
++            return 0;
++        }
++        if (buffer == NULL) {
++            return total_len;
++        }
++        uint16_t avail = (uint16_t)(total_len - offset);
++        uint16_t copy_len = avail < buffer_size ? avail : buffer_size;
++        memcpy(buffer, script + offset, copy_len);
++        return copy_len;
++    }
++    return 0;
++}
++
++static int huck_service_write_callback(hci_con_handle_t con_handle, uint16_t attribute_handle, uint16_t transaction_mode, uint16_t offset, uint8_t *buffer, uint16_t buffer_size) {
++    UNUSED(con_handle);
++    UNUSED(offset);
++    if (transaction_mode != ATT_TRANSACTION_MODE_NONE) {
++        return ATT_ERROR_ATTRIBUTE_NOT_LONG;
++    }
++    if (attribute_handle == huck_status_value_handle) {
++        huck_last_result = HUCK_RES_NONE;
++        return 0;
++    }
++    if (attribute_handle == huck_control_value_handle) {
++        if (buffer_size >= 2 && buffer[0] == 0x01) {
++            if (buffer[1] < HUCK_NUM_SLOTS) {
++                huck_io_slot = buffer[1];
++                pbsys_status_set_selected_slot(buffer[1]);
++            }
++        } else if (buffer_size >= 2 && buffer[0] == 0x02) {
++            huck_trigger_slot(buffer[1], true);
++        } else if (buffer_size >= 1 && buffer[0] == 0x03) {
++            huck_store_reset();
++        } else if (buffer_size >= 1 && buffer[0] == 0x04) {
++            huck_stop();
++        }
++        return 0;
++    }
++    if (attribute_handle == huck_payload_value_handle) {
++        if (buffer_size >= 5) {
++            uint8_t slot = buffer[0];
++            uint16_t chunk_off = (uint16_t)buffer[1] | ((uint16_t)buffer[2] << 8);
++            uint16_t total_len = (uint16_t)buffer[3] | ((uint16_t)buffer[4] << 8);
++            huck_store_write_chunk(slot, chunk_off, total_len, &buffer[5], (uint16_t)(buffer_size - 5));
++            if (slot < HUCK_NUM_SLOTS) {
++                huck_io_slot = slot;
++            }
++        }
++        return 0;
++    }
++    return 0;
++}
++
+ void pybricks_service_server_init(
+     pybricks_characteristic_write_callback_t write_callback,
+     pybricks_characteristic_configuration_callback_t configuration_callback) {
+@@ -144,6 +266,20 @@ void pybricks_service_server_init(
+     pybricks_service.read_callback = &pybricks_service_read_callback;
+     pybricks_service.write_callback = &pybricks_service_write_callback;
+     att_server_register_service_handler(&pybricks_service);
++
++    // Register HuckOS Flipper payload configuration service if present in ATT DB.
++    uint16_t huck_start = 0;
++    uint16_t huck_end = 0xffff;
++    if (gatt_server_get_handle_range_for_service_with_uuid128(huck_service_uuid, &huck_start, &huck_end) != 0) {
++        huck_status_value_handle = gatt_server_get_value_handle_for_characteristic_with_uuid128(huck_start, huck_end, huck_status_char_uuid);
++        huck_control_value_handle = gatt_server_get_value_handle_for_characteristic_with_uuid128(huck_start, huck_end, huck_control_char_uuid);
++        huck_payload_value_handle = gatt_server_get_value_handle_for_characteristic_with_uuid128(huck_start, huck_end, huck_payload_char_uuid);
++        huck_service.start_handle = huck_start;
++        huck_service.end_handle = huck_end;
++        huck_service.read_callback = &huck_service_read_callback;
++        huck_service.write_callback = &huck_service_write_callback;
++        att_server_register_service_handler(&huck_service);
++    }
+ }
+ 
+ /**
 diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
 index 683b565..7d0bbe2 100644
 --- a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
@@ -94,10 +296,10 @@ index 6662696..1ecfc36 100644
  #endif /* _USBD_DESC_H_ */
 diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.c b/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.c
 new file mode 100644
-index 0000000..32581dc
+index 0000000..7bcb760
 --- /dev/null
 +++ b/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.c
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,257 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: USB HID Boot Keyboard class driver for STM32 USBD.
 +
@@ -157,81 +359,40 @@ index 0000000..32581dc
 +};
 +
 +__ALIGN_BEGIN static uint8_t USBD_HID_Keyboard_CfgDesc[USB_HID_CONFIG_DESC_SIZ] __ALIGN_END = {
-+    // Configuration Descriptor
-+    0x09,                           // bLength
-+    USB_DESC_TYPE_CONFIGURATION,    // bDescriptorType
-+    USB_HID_CONFIG_DESC_SIZ, 0x00,  // wTotalLength
-+    0x01,                           // bNumInterfaces
-+    0x01,                           // bConfigurationValue
-+    0x00,                           // iConfiguration
-+    0x80,                           // bmAttributes: bus powered
-+    0xFA,                           // bMaxPower: 500 mA
-+
-+    // Interface Descriptor (HID Boot Keyboard)
-+    0x09,                           // bLength
-+    USB_DESC_TYPE_INTERFACE,        // bDescriptorType
-+    0x00,                           // bInterfaceNumber
-+    0x00,                           // bAlternateSetting
-+    0x01,                           // bNumEndpoints
-+    0x03,                           // bInterfaceClass: HID
-+    0x01,                           // bInterfaceSubClass: Boot Interface
-+    0x01,                           // bInterfaceProtocol: Keyboard
-+    0x00,                           // iInterface
-+
-+    // HID Descriptor
-+    0x09,                           // bLength
-+    HID_DESCRIPTOR_TYPE,            // bDescriptorType
-+    0x11, 0x01,                     // bcdHID: 1.11
-+    0x00,                           // bCountryCode
-+    0x01,                           // bNumDescriptors
-+    HID_REPORT_DESC,                // bDescriptorType: Report
-+    HID_KEYBOARD_REPORT_DESC_SIZE, 0x00, // wItemLength
-+
-+    // Endpoint Descriptor (IN1 Interrupt)
-+    0x07,                           // bLength
-+    USB_DESC_TYPE_ENDPOINT,         // bDescriptorType
-+    USBD_HID_KEYBOARD_EPIN_ADDR,    // bEndpointAddress
-+    0x03,                           // bmAttributes: Interrupt
-+    USBD_HID_KEYBOARD_EPIN_SIZE, 0x00, // wMaxPacketSize
-+    USBD_HID_KEYBOARD_BINTERVAL,    // bInterval (10 ms)
++    0x09, USB_DESC_TYPE_CONFIGURATION, USB_HID_CONFIG_DESC_SIZ, 0x00, 0x01, 0x01, 0x00, 0x80, 0xFA,
++    0x09, USB_DESC_TYPE_INTERFACE, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00,
++    0x09, HID_DESCRIPTOR_TYPE, 0x11, 0x01, 0x00, 0x01, HID_REPORT_DESC, HID_KEYBOARD_REPORT_DESC_SIZE, 0x00,
++    0x07, USB_DESC_TYPE_ENDPOINT, USBD_HID_KEYBOARD_EPIN_ADDR, 0x03, USBD_HID_KEYBOARD_EPIN_SIZE, 0x00, USBD_HID_KEYBOARD_BINTERVAL,
 +};
 +
 +__ALIGN_BEGIN static uint8_t USBD_HID_Keyboard_Desc[USB_HID_DESC_SIZ] __ALIGN_END = {
-+    0x09,
-+    HID_DESCRIPTOR_TYPE,
-+    0x11, 0x01,
-+    0x00,
-+    0x01,
-+    HID_REPORT_DESC,
-+    HID_KEYBOARD_REPORT_DESC_SIZE, 0x00,
++    0x09, HID_DESCRIPTOR_TYPE, 0x11, 0x01, 0x00, 0x01, HID_REPORT_DESC, HID_KEYBOARD_REPORT_DESC_SIZE, 0x00,
 +};
 +
-+// Standard 8-byte USB HID Boot Keyboard Report Descriptor:
-+// [modifier byte, reserved byte, 6 key codes].
 +__ALIGN_BEGIN static uint8_t USBD_HID_Keyboard_ReportDesc[HID_KEYBOARD_REPORT_DESC_SIZE] __ALIGN_END = {
-+    0x05, 0x01,       // Usage Page (Generic Desktop)
-+    0x09, 0x06,       // Usage (Keyboard)
-+    0xA1, 0x01,       // Collection (Application)
-+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
-+    0x19, 0xE0,       //   Usage Minimum (Left Control)
-+    0x29, 0xE7,       //   Usage Maximum (Right GUI)
-+    0x15, 0x00,       //   Logical Minimum (0)
-+    0x25, 0x01,       //   Logical Maximum (1)
-+    0x75, 0x01,       //   Report Size (1)
-+    0x95, 0x08,       //   Report Count (8)
-+    0x81, 0x02,       //   Input (Data, Var, Abs)
-+    0x95, 0x01,       //   Report Count (1)
-+    0x75, 0x08,       //   Report Size (8)
-+    0x81, 0x01,       //   Input (Const)
-+    0x95, 0x06,       //   Report Count (6)
-+    0x75, 0x08,       //   Report Size (8)
-+    0x15, 0x00,       //   Logical Minimum (0)
-+    0x25, 0x65,       //   Logical Maximum (101)
-+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
-+    0x19, 0x00,       //   Usage Minimum (0)
-+    0x29, 0x65,       //   Usage Maximum (101)
-+    0x81, 0x00,       //   Input (Data, Array)
-+    0xC0,             // End Collection
++    0x05, 0x01,
++    0x09, 0x06,
++    0xA1, 0x01,
++    0x05, 0x07,
++    0x19, 0xE0,
++    0x29, 0xE7,
++    0x15, 0x00,
++    0x25, 0x01,
++    0x75, 0x01,
++    0x95, 0x08,
++    0x81, 0x02,
++    0x95, 0x01,
++    0x75, 0x08,
++    0x81, 0x01,
++    0x95, 0x06,
++    0x75, 0x08,
++    0x15, 0x00,
++    0x25, 0x65,
++    0x05, 0x07,
++    0x19, 0x00,
++    0x29, 0x65,
++    0x81, 0x00,
++    0xC0,
 +};
 +
 +static USBD_HID_Keyboard_HandleTypeDef huck_hid_handle;
@@ -239,14 +400,13 @@ index 0000000..32581dc
 +static uint8_t USBD_HID_Keyboard_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx) {
 +    UNUSED(cfgidx);
 +    memset(&huck_hid_handle, 0, sizeof(huck_hid_handle));
-+    huck_hid_handle.Protocol = 1U; // Report protocol
++    huck_hid_handle.Protocol = 1U;
 +    huck_hid_handle.state = HID_IDLE;
 +    pdev->pClassData = &huck_hid_handle;
 +
 +    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].bInterval = USBD_HID_KEYBOARD_BINTERVAL;
 +    (void)USBD_LL_OpenEP(pdev, USBD_HID_KEYBOARD_EPIN_ADDR, USBD_EP_TYPE_INTR, USBD_HID_KEYBOARD_EPIN_SIZE);
 +    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].is_used = 1U;
-+
 +    return USBD_OK;
 +}
 +
@@ -433,7 +593,7 @@ index 0000000..00ac0cc
 +
 +#endif // __USBD_HID_KEYBOARD_H
 diff --git a/lib/pbio/drv/usb/usb_stm32.c b/lib/pbio/drv/usb/usb_stm32.c
-index 2769e6b..eecf235 100644
+index 2769e6b..e3649e3 100644
 --- a/lib/pbio/drv/usb/usb_stm32.c
 +++ b/lib/pbio/drv/usb/usb_stm32.c
 @@ -14,6 +14,8 @@
@@ -469,16 +629,20 @@ index 2769e6b..eecf235 100644
          PBIO_OS_ASYNC_RESET(state);
          pbio_os_request_poll();
          return PBIO_ERROR_AGAIN;
-@@ -193,7 +203,7 @@ pbio_error_t pbdrv_usb_wait_until_configured(pbio_os_state_t *state) {
+@@ -193,7 +203,11 @@ pbio_error_t pbdrv_usb_wait_until_configured(pbio_os_state_t *state) {
  }
  
  bool pbdrv_usb_is_ready(void) {
 -    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE;
 +    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE && huck_mode != HUCK_MODE_KEYBOARD;
++}
++
++bool huck_usb_is_vbus_active(void) {
++    return vbus_active;
  }
  
  pbdrv_usb_bcd_t pbdrv_usb_get_bcd(void) {
-@@ -215,6 +225,9 @@ void pbdrv_usb_stm32_handle_otg_fs_irq(void) {
+@@ -215,6 +229,9 @@ void pbdrv_usb_stm32_handle_otg_fs_irq(void) {
   */
  void pbdrv_usb_stm32_handle_vbus_irq(bool active) {
      vbus_active = active;
@@ -488,7 +652,7 @@ index 2769e6b..eecf235 100644
      pbio_os_request_poll();
  }
  
-@@ -348,6 +361,141 @@ uint32_t pbdrv_usb_rx_read(uint8_t *data, uint32_t size) {
+@@ -348,6 +365,144 @@ uint32_t pbdrv_usb_rx_read(uint8_t *data, uint32_t size) {
      return count;
  }
  
@@ -497,43 +661,13 @@ index 2769e6b..eecf235 100644
 +static bool huck_usb_is_hid;
 +static bool huck_usb_typed;
 +
-+// US layout key codes. Bit 7 means shift.
-+static uint8_t huck_hid_key_code(char c) {
-+    if (c >= 'a' && c <= 'z') {
-+        return 0x04 + c - 'a';
-+    }
-+    if (c >= 'A' && c <= 'Z') {
-+        return 0x80 | (0x04 + c - 'A');
-+    }
-+    if (c >= '1' && c <= '9') {
-+        return 0x1E + c - '1';
-+    }
-+    static const char plain[] = "0-=[]\\;'`,./";
-+    static const uint8_t plain_codes[] = { 0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38 };
-+    static const char shifted[] = ")_+{}|:\"~<>?!@#$%^&*(";
-+    static const uint8_t shifted_codes[] = {
-+        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-+        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
-+    };
-+    for (size_t i = 0; plain[i]; i++) {
-+        if (plain[i] == c) {
-+            return plain_codes[i];
-+        }
-+    }
-+    for (size_t i = 0; shifted[i]; i++) {
-+        if (shifted[i] == c) {
-+            return 0x80 | shifted_codes[i];
-+        }
-+    }
-+    return 0;
-+}
-+
 +static pbio_error_t huck_usb_process_thread(pbio_os_state_t *state, void *context) {
 +    static pbio_os_timer_t timer;
 +    static uint8_t report[USBD_HID_KEYBOARD_EPIN_SIZE];
-+    static size_t step;
-+    static uint8_t phase;
++    static huck_exec_t exec_ctx;
++    static huck_action_t act;
 +    static bool want_hid;
++    static uint8_t slot;
 +
 +    PBIO_OS_ASYNC_BEGIN(state);
 +
@@ -566,7 +700,7 @@ index 2769e6b..eecf235 100644
 +            continue;
 +        }
 +
-+        // Give the host OS time to bind the HID keyboard driver after enumeration.
++        // Wait briefly for host OS to attach HID keyboard driver after enumeration.
 +        pbio_os_timer_set(&timer, 1200);
 +        PBIO_OS_AWAIT_UNTIL(state,
 +            pbio_os_timer_is_expired(&timer) ||
@@ -577,44 +711,77 @@ index 2769e6b..eecf235 100644
 +        }
 +
 +        huck_usb_typed = true;
++        slot = pbsys_status_get_selected_slot();
++        if (slot >= HUCK_NUM_SLOTS) {
++            slot = 0;
++        }
++        huck_last_slot = slot;
++        huck_exec_init(&exec_ctx, slot);
 +
-+        // Step 0 is Win+R, then one step per character of HUCK_URL, then Enter.
-+        for (step = 0; step < sizeof(HUCK_URL) + 1; step++) {
-+            for (phase = 0; phase < 2; phase++) {
-+                if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
-+                    goto done_typing;
-+                }
-+                memset(report, 0, sizeof(report));
-+                if (phase == 0) {
-+                    if (step == 0) {
-+                        report[0] = 0x08; // left GUI (Win)
-+                        report[2] = 0x15; // R
-+                    } else if (step == sizeof(HUCK_URL)) {
-+                        report[2] = 0x28; // Enter
-+                    } else {
-+                        uint8_t code = huck_hid_key_code(HUCK_URL[step - 1]);
-+                        report[0] = (code & 0x80) ? 0x02 : 0; // left Shift
-+                        report[2] = code & 0x7F;
-+                    }
-+                }
++        if (exec_ctx.len == 0) {
++            huck_last_result = HUCK_RES_EMPTY;
++            huck_done = true;
++            pbio_os_request_poll();
++            continue;
++        }
 +
-+                PBIO_OS_AWAIT_UNTIL(state,
-+                    !USBD_HID_Keyboard_IsBusy(&husbd) ||
-+                    huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
-+                if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
-+                    goto done_typing;
++        for (;;) {
++            if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
++                huck_last_result = HUCK_RES_ABORTED;
++                goto done_typing;
++            }
++            act = huck_exec_next(&exec_ctx);
++            if (act.type == HUCK_ACT_DONE) {
++                break;
++            }
++            if (act.type == HUCK_ACT_DELAY) {
++                if (act.after_ms > 0) {
++                    PBIO_OS_AWAIT_MS(state, &timer, act.after_ms);
 +                }
-+                USBD_HID_Keyboard_SendReport(&husbd, report, sizeof(report));
-+                PBIO_OS_AWAIT_UNTIL(state,
-+                    !USBD_HID_Keyboard_IsBusy(&husbd) ||
-+                    huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++                continue;
++            }
 +
-+                // Wait after key press, and wait 800 ms for the Run dialog after Win+R.
-+                PBIO_OS_AWAIT_MS(state, &timer, (phase == 0) ? 20 : (step == 0 ? 800 : 30));
++            // Key press report.
++            memset(report, 0, sizeof(report));
++            report[0] = act.mod;
++            report[2] = act.keycode;
++            PBIO_OS_AWAIT_UNTIL(state,
++                !USBD_HID_Keyboard_IsBusy(&husbd) ||
++                huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++            if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
++                huck_last_result = HUCK_RES_ABORTED;
++                goto done_typing;
++            }
++            USBD_HID_Keyboard_SendReport(&husbd, report, sizeof(report));
++            PBIO_OS_AWAIT_UNTIL(state,
++                !USBD_HID_Keyboard_IsBusy(&husbd) ||
++                huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++
++            if (act.hold_ms > 0) {
++                PBIO_OS_AWAIT_MS(state, &timer, act.hold_ms);
++            }
++
++            // Key release report.
++            memset(report, 0, sizeof(report));
++            PBIO_OS_AWAIT_UNTIL(state,
++                !USBD_HID_Keyboard_IsBusy(&husbd) ||
++                huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++            if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
++                huck_last_result = HUCK_RES_ABORTED;
++                goto done_typing;
++            }
++            USBD_HID_Keyboard_SendReport(&husbd, report, sizeof(report));
++            PBIO_OS_AWAIT_UNTIL(state,
++                !USBD_HID_Keyboard_IsBusy(&husbd) ||
++                huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++
++            if (act.after_ms > 0) {
++                PBIO_OS_AWAIT_MS(state, &timer, act.after_ms);
 +            }
 +        }
 +
-+        PBIO_OS_AWAIT_MS(state, &timer, 500);
++        huck_last_result = HUCK_RES_OK;
++        PBIO_OS_AWAIT_MS(state, &timer, 400);
 +        if (huck_mode == HUCK_MODE_KEYBOARD) {
 +            huck_done = true;
 +            pbio_os_request_poll();
@@ -630,7 +797,7 @@ index 2769e6b..eecf235 100644
  void pbdrv_usb_init(void) {
      // Link the driver data structures
      husbd.pData = &hpcd;
-@@ -356,15 +504,21 @@ void pbdrv_usb_init(void) {
+@@ -356,15 +511,21 @@ void pbdrv_usb_init(void) {
      #if PBDRV_CONFIG_USB_CHARGE_ONLY
      USBD_Init(&husbd, NULL, 0);
      #else
@@ -654,33 +821,116 @@ index 2769e6b..eecf235 100644
  }
 diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
 new file mode 100644
-index 0000000..be029da
+index 0000000..eb601e9
 --- /dev/null
 +++ b/lib/pbio/include/huck.h
-@@ -0,0 +1,21 @@
-+// Huck-OS: USB HID keyboard mode for the LEGO SPIKE Hub.
+@@ -0,0 +1,78 @@
++// Huck-OS: USB HID keyboard & Flipper-style DuckyScript engine for SPIKE Hub.
 +#ifndef HUCK_H
 +#define HUCK_H
 +
 +#include <stdbool.h>
++#include <stddef.h>
 +#include <stdint.h>
 +
-+#define HUCK_URL "https://google.com"
-+#define HUCK_NAME "keyboard"
++#define HUCK_NAME           "keyboard"
++#define HUCK_NUM_SLOTS      5
++#define HUCK_SLOT_MAX       384
++#define HUCK_MAGIC          0x4B435548u // "HUCK"
 +
 +typedef enum {
-+    HUCK_MODE_IDLE,     // Waiting (white light), Pybricks USB, Bluetooth quiet.
-+    HUCK_MODE_APP,      // Green blinking, waiting for Pybricks Code (USB + BLE).
-+    HUCK_MODE_KEYBOARD, // Red, USB HID keyboard over cable.
++    HUCK_MODE_IDLE = 0,     // Waiting (white light), Pybricks USB, Bluetooth quiet.
++    HUCK_MODE_APP = 1,      // Green blinking, waiting for iOS app / Pybricks Code.
++    HUCK_MODE_KEYBOARD = 2, // Red, USB HID keyboard over cable.
 +} huck_mode_t;
 +
++typedef enum {
++    HUCK_RES_NONE = 0,
++    HUCK_RES_OK = 1,
++    HUCK_RES_ABORTED = 2,
++    HUCK_RES_EMPTY = 3,
++} huck_result_t;
++
++typedef struct {
++    uint32_t magic;
++    uint8_t active_slot;
++    uint8_t reserved[3];
++    uint16_t lengths[HUCK_NUM_SLOTS];
++    char scripts[HUCK_NUM_SLOTS][HUCK_SLOT_MAX];
++} huck_store_t;
++
++typedef enum {
++    HUCK_ACT_KEY = 0,
++    HUCK_ACT_DELAY = 1,
++    HUCK_ACT_DONE = 2,
++} huck_action_type_t;
++
++typedef struct {
++    huck_action_type_t type;
++    uint8_t mod;
++    uint8_t keycode;
++    uint16_t hold_ms;
++    uint16_t after_ms;
++} huck_action_t;
++
++typedef struct {
++    const char *script;
++    size_t len;
++    size_t pos;
++    size_t str_pos;
++    size_t str_end;
++    uint16_t default_delay_ms;
++    bool append_enter;
++    bool in_string;
++} huck_exec_t;
++
 +extern volatile uint8_t huck_mode;
-+// Set by the USB HID driver once the address has been typed.
 +extern volatile bool huck_done;
++extern volatile bool huck_return_to_app;
++extern volatile uint8_t huck_io_slot;
++extern volatile uint8_t huck_last_result;
++extern volatile uint8_t huck_last_slot;
++
++void huck_store_ensure_init(void);
++void huck_store_reset(void);
++const char *huck_store_get_script(uint8_t slot, uint16_t *out_len);
++void huck_store_write_chunk(uint8_t slot, uint16_t offset, uint16_t total_len, const uint8_t *data, uint16_t chunk_len);
++void huck_trigger_slot(uint8_t slot, bool return_to_app);
++void huck_stop(void);
++bool huck_usb_is_vbus_active(void);
++
++void huck_exec_init(huck_exec_t *ctx, uint8_t slot);
++huck_action_t huck_exec_next(huck_exec_t *ctx);
 +
 +#endif // HUCK_H
+diff --git a/lib/pbio/platform/prime_hub_f4/pbsysconfig.h b/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
+index ac43fef..7ccfdbc 100644
+--- a/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
++++ b/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
+@@ -23,7 +23,7 @@
+ #define PBSYS_CONFIG_MAIN                           (1)
+ #define PBSYS_CONFIG_STORAGE                        (1)
+ #define PBSYS_CONFIG_STORAGE_NUM_SLOTS              (5)
+-#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (512)
++#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (2048)
+ #define PBSYS_CONFIG_STATUS_LIGHT                   (1)
+ #define PBSYS_CONFIG_STATUS_LIGHT_BATTERY           (1)
+ #define PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH         (1)
+diff --git a/lib/pbio/platform/prime_hub_h5/pbsysconfig.h b/lib/pbio/platform/prime_hub_h5/pbsysconfig.h
+index 2d2150f..03bfcb4 100644
+--- a/lib/pbio/platform/prime_hub_h5/pbsysconfig.h
++++ b/lib/pbio/platform/prime_hub_h5/pbsysconfig.h
+@@ -23,7 +23,7 @@
+ #define PBSYS_CONFIG_MAIN                           (1)
+ #define PBSYS_CONFIG_STORAGE                        (1)
+ #define PBSYS_CONFIG_STORAGE_NUM_SLOTS              (5)
+-#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (512)
++#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (2048)
+ #define PBSYS_CONFIG_STATUS_LIGHT                   (1)
+ #define PBSYS_CONFIG_STATUS_LIGHT_BATTERY           (1)
+ #define PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH         (1)
 diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
-index 57eac8d..8c6e087 100644
+index 57eac8d..47aa8e0 100644
 --- a/lib/pbio/sys/hmi_pup.c
 +++ b/lib/pbio/sys/hmi_pup.c
 @@ -12,6 +12,7 @@
@@ -691,19 +941,23 @@ index 57eac8d..8c6e087 100644
  #include <pbdrv/bluetooth.h>
  #include <pbio/bluetooth.h>
  #include <pbdrv/led.h>
-@@ -219,7 +220,10 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+@@ -219,7 +220,14 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
 -static bool bluetooth_is_enabled(void) {
 +volatile uint8_t huck_mode = HUCK_MODE_IDLE;
 +volatile bool huck_done = false;
++volatile bool huck_return_to_app = false;
++volatile uint8_t huck_io_slot = 0;
++volatile uint8_t huck_last_result = HUCK_RES_NONE;
++volatile uint8_t huck_last_slot = 0;
 +
 +static __attribute__((unused)) bool bluetooth_is_enabled(void) {
      #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
      return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
      #else
-@@ -248,9 +252,14 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -248,9 +256,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
      // Used as a local variable in a few places, but the value needs to persist
      // during the async start advertising call.
      static bool should_advertise;
@@ -711,14 +965,16 @@ index 57eac8d..8c6e087 100644
  
      PBIO_OS_ASYNC_BEGIN(state);
  
++    huck_store_ensure_init();
 +    huck_mode = HUCK_MODE_IDLE;
 +    huck_done = false;
++    huck_return_to_app = false;
 +    pbio_os_request_poll();
 +
      pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
  
      // Always start by setting initial connection state indications.
-@@ -298,15 +307,22 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -298,15 +313,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
              }
  
              // Wait condition: button pressed, program start requested, or connection change.
@@ -726,10 +982,11 @@ index 57eac8d..8c6e087 100644
 +            pbdrv_button_get_pressed() || pbsys_main_program_start_is_requested() || pbsys_hmi_handle_connection_change || huck_done;
          }));
  
-+        // The address was typed: leave keyboard mode.
++        // The script finished: return to app mode if triggered from app, else idle.
 +        if (huck_done) {
 +            huck_done = false;
-+            huck_mode = HUCK_MODE_IDLE;
++            huck_mode = huck_return_to_app ? HUCK_MODE_APP : HUCK_MODE_IDLE;
++            huck_return_to_app = false;
 +            pbio_os_request_poll();
 +            pbsys_hmi_handle_connection_change = true;
 +        }
@@ -745,7 +1002,7 @@ index 57eac8d..8c6e087 100644
              PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
              continue;
          }
-@@ -318,34 +334,12 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -318,34 +341,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
  
          #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
@@ -775,6 +1032,7 @@ index 57eac8d..8c6e087 100644
 -            }
 -
 -            // Set requested state.
++            huck_return_to_app = false;
 +            huck_mode = (huck_mode == HUCK_MODE_APP) ? HUCK_MODE_IDLE : HUCK_MODE_APP;
 +            pbio_os_request_poll();
 +            should_advertise = (huck_mode == HUCK_MODE_APP) && !pbsys_host_is_connected();
@@ -784,13 +1042,13 @@ index 57eac8d..8c6e087 100644
              continue;
          }
          #endif // PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
-@@ -363,16 +357,24 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -363,16 +365,25 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
          #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
  
 -        // On center, attempt to start program.
 +        // Center button: a click toggles USB keyboard mode, holding it for two
-+        // seconds waits for the app. Keeping it held (5 s) turns the hub off.
++        // seconds waits for the iOS app. Keeping it held (5 s) turns the hub off.
          if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
 -            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
 -            if (err == PBIO_SUCCESS) {
@@ -799,6 +1057,7 @@ index 57eac8d..8c6e087 100644
 +            pbio_os_timer_set(&press_timer, 2000);
 +            PBIO_OS_AWAIT_UNTIL(state, !pbdrv_button_get_pressed() || pbio_os_timer_is_expired(&press_timer));
 +
++            huck_return_to_app = false;
 +            if (pbio_os_timer_is_expired(&press_timer)) {
 +                huck_mode = HUCK_MODE_APP;
 +            } else if (huck_mode == HUCK_MODE_IDLE) {
@@ -816,7 +1075,7 @@ index 57eac8d..8c6e087 100644
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
-@@ -388,6 +390,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -388,6 +399,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          pbdrv_button_get_pressed();
      }));
  
@@ -826,6 +1085,417 @@ index 57eac8d..8c6e087 100644
      // Stop advertising if we are still doing so.
      DEBUG_PRINT("Stop advertising on HMI exit.\n");
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
+diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
+new file mode 100644
+index 0000000..3d95936
+--- /dev/null
++++ b/lib/pbio/sys/huck.c
+@@ -0,0 +1,405 @@
++// SPDX-License-Identifier: MIT
++// Huck-OS: Persistent 5-slot DuckyScript storage and parser for SPIKE Hub.
++
++#include <pbsys/config.h>
++#include <pbsys/status.h>
++#include <pbsys/storage.h>
++#include <pbio/os.h>
++#include <pbio/util.h>
++#include <huck.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#if PBSYS_CONFIG_STORAGE
++
++static huck_store_t *get_store(void) {
++    uint8_t *raw = NULL;
++    if (pbsys_storage_get_user_data(0, &raw, sizeof(huck_store_t)) != PBIO_SUCCESS || raw == NULL) {
++        return NULL;
++    }
++    return (huck_store_t *)raw;
++}
++
++static void set_default_slot(huck_store_t *s, uint8_t slot, const char *text) {
++    size_t n = strlen(text);
++    if (n >= HUCK_SLOT_MAX) {
++        n = HUCK_SLOT_MAX - 1;
++    }
++    s->lengths[slot] = (uint16_t)n;
++    memset(s->scripts[slot], 0, HUCK_SLOT_MAX);
++    memcpy(s->scripts[slot], text, n);
++}
++
++void huck_store_reset(void) {
++    huck_store_t *s = get_store();
++    if (!s) {
++        return;
++    }
++    memset(s, 0, sizeof(*s));
++    s->magic = HUCK_MAGIC;
++    s->active_slot = 0;
++    set_default_slot(s, 0, "GUI r\nDELAY 800\nSTRINGLN https://google.com");
++    set_default_slot(s, 1, "GUI r\nDELAY 800\nSTRINGLN cmd");
++    set_default_slot(s, 2, "GUI r\nDELAY 800\nSTRINGLN powershell");
++    set_default_slot(s, 3, "GUI SPACE\nDELAY 500\nSTRINGLN https://google.com");
++    set_default_slot(s, 4, "CTRL SHIFT ESC");
++    pbsys_storage_request_write();
++}
++
++void huck_store_ensure_init(void) {
++    huck_store_t *s = get_store();
++    if (!s) {
++        return;
++    }
++    if (s->magic != HUCK_MAGIC) {
++        huck_store_reset();
++    } else {
++        for (uint8_t i = 0; i < HUCK_NUM_SLOTS; i++) {
++            if (s->lengths[i] >= HUCK_SLOT_MAX) {
++                s->lengths[i] = HUCK_SLOT_MAX - 1;
++            }
++            s->scripts[i][s->lengths[i]] = '\0';
++        }
++    }
++}
++
++const char *huck_store_get_script(uint8_t slot, uint16_t *out_len) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || slot >= HUCK_NUM_SLOTS) {
++        if (out_len) {
++            *out_len = 0;
++        }
++        return "";
++    }
++    if (out_len) {
++        *out_len = s->lengths[slot];
++    }
++    return s->scripts[slot];
++}
++
++void huck_store_write_chunk(uint8_t slot, uint16_t offset, uint16_t total_len, const uint8_t *data, uint16_t chunk_len) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || slot >= HUCK_NUM_SLOTS) {
++        return;
++    }
++    if (total_len >= HUCK_SLOT_MAX) {
++        total_len = HUCK_SLOT_MAX - 1;
++    }
++    if (offset == 0) {
++        memset(s->scripts[slot], 0, HUCK_SLOT_MAX);
++        s->lengths[slot] = total_len;
++    }
++    if (offset < total_len && chunk_len > 0) {
++        uint16_t avail = total_len - offset;
++        uint16_t copy_len = chunk_len < avail ? chunk_len : avail;
++        memcpy(s->scripts[slot] + offset, data, copy_len);
++    }
++    s->scripts[slot][s->lengths[slot]] = '\0';
++    pbsys_storage_request_write();
++}
++
++void huck_trigger_slot(uint8_t slot, bool return_to_app) {
++    if (slot < HUCK_NUM_SLOTS) {
++        pbsys_status_set_selected_slot(slot);
++        huck_io_slot = slot;
++    }
++    huck_return_to_app = return_to_app;
++    huck_done = false;
++    huck_mode = HUCK_MODE_KEYBOARD;
++    pbio_os_request_poll();
++}
++
++void huck_stop(void) {
++    huck_return_to_app = false;
++    huck_done = false;
++    huck_mode = HUCK_MODE_IDLE;
++    pbio_os_request_poll();
++}
++
++// US QWERTY ASCII -> HID usage code (bit 7 = Shift).
++static uint8_t ascii_to_hid(char c) {
++    if (c >= 'a' && c <= 'z') {
++        return (uint8_t)(0x04 + (c - 'a'));
++    }
++    if (c >= 'A' && c <= 'Z') {
++        return (uint8_t)(0x80 | (0x04 + (c - 'A')));
++    }
++    if (c >= '1' && c <= '9') {
++        return (uint8_t)(0x1E + (c - '1'));
++    }
++    if (c == ' ') {
++        return 0x2C;
++    }
++    if (c == '\t') {
++        return 0x2B;
++    }
++    static const char plain[] = "0-=[]\\;'`,./";
++    static const uint8_t plain_codes[] = {
++        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
++    };
++    static const char shifted[] = ")_+{}|:\"~<>?!@#$%^&*(";
++    static const uint8_t shifted_codes[] = {
++        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
++        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
++    };
++    for (size_t i = 0; plain[i]; i++) {
++        if (plain[i] == c) {
++            return plain_codes[i];
++        }
++    }
++    for (size_t i = 0; shifted[i]; i++) {
++        if (shifted[i] == c) {
++            return (uint8_t)(0x80 | shifted_codes[i]);
++        }
++    }
++    return 0;
++}
++
++static char upper_ch(char c) {
++    return (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
++}
++
++static bool token_eq(const char *tok, size_t len, const char *lit) {
++    size_t l = strlen(lit);
++    if (len != l) {
++        return false;
++    }
++    for (size_t i = 0; i < len; i++) {
++        if (upper_ch(tok[i]) != lit[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static uint16_t parse_uint(const char *s, size_t len) {
++    uint32_t v = 0;
++    for (size_t i = 0; i < len; i++) {
++        if (s[i] >= '0' && s[i] <= '9') {
++            v = v * 10u + (uint32_t)(s[i] - '0');
++            if (v > 60000u) {
++                v = 60000u;
++                break;
++            }
++        } else {
++            break;
++        }
++    }
++    return (uint16_t)v;
++}
++
++static uint8_t parse_modifier(const char *tok, size_t len) {
++    if (token_eq(tok, len, "CTRL") || token_eq(tok, len, "CONTROL")) {
++        return 0x01;
++    }
++    if (token_eq(tok, len, "SHIFT")) {
++        return 0x02;
++    }
++    if (token_eq(tok, len, "ALT") || token_eq(tok, len, "OPTION")) {
++        return 0x04;
++    }
++    if (token_eq(tok, len, "GUI") || token_eq(tok, len, "WINDOWS") ||
++        token_eq(tok, len, "COMMAND") || token_eq(tok, len, "CMD") ||
++        token_eq(tok, len, "SUPER")) {
++        return 0x08;
++    }
++    if (token_eq(tok, len, "RCTRL")) {
++        return 0x10;
++    }
++    if (token_eq(tok, len, "RSHIFT")) {
++        return 0x20;
++    }
++    if (token_eq(tok, len, "RALT")) {
++        return 0x40;
++    }
++    if (token_eq(tok, len, "RGUI")) {
++        return 0x80;
++    }
++    return 0;
++}
++
++static uint8_t parse_special_key(const char *tok, size_t len, uint8_t *extra_mod) {
++    if (len == 1) {
++        uint8_t code = ascii_to_hid(tok[0]);
++        if (code & 0x80) {
++            *extra_mod |= 0x02;
++        }
++        return code & 0x7F;
++    }
++    if (token_eq(tok, len, "ENTER") || token_eq(tok, len, "RETURN")) return 0x28;
++    if (token_eq(tok, len, "ESC") || token_eq(tok, len, "ESCAPE")) return 0x29;
++    if (token_eq(tok, len, "BACKSPACE") || token_eq(tok, len, "BKSP")) return 0x2A;
++    if (token_eq(tok, len, "TAB")) return 0x2B;
++    if (token_eq(tok, len, "SPACE")) return 0x2C;
++    if (token_eq(tok, len, "CAPSLOCK")) return 0x39;
++    if (token_eq(tok, len, "PRINTSCREEN")) return 0x46;
++    if (token_eq(tok, len, "PAUSE") || token_eq(tok, len, "BREAK")) return 0x48;
++    if (token_eq(tok, len, "INSERT")) return 0x49;
++    if (token_eq(tok, len, "HOME")) return 0x4A;
++    if (token_eq(tok, len, "PAGEUP")) return 0x4B;
++    if (token_eq(tok, len, "DELETE") || token_eq(tok, len, "DEL")) return 0x4C;
++    if (token_eq(tok, len, "END")) return 0x4D;
++    if (token_eq(tok, len, "PAGEDOWN")) return 0x4E;
++    if (token_eq(tok, len, "RIGHT") || token_eq(tok, len, "RIGHTARROW")) return 0x4F;
++    if (token_eq(tok, len, "LEFT") || token_eq(tok, len, "LEFTARROW")) return 0x50;
++    if (token_eq(tok, len, "DOWN") || token_eq(tok, len, "DOWNARROW")) return 0x51;
++    if (token_eq(tok, len, "UP") || token_eq(tok, len, "UPARROW")) return 0x52;
++    if (token_eq(tok, len, "MENU") || token_eq(tok, len, "APP")) return 0x65;
++    if (len >= 2 && upper_ch(tok[0]) == 'F') {
++        uint16_t fn = parse_uint(tok + 1, len - 1);
++        if (fn >= 1 && fn <= 12) {
++            return (uint8_t)(0x3A + fn - 1);
++        }
++    }
++    return 0;
++}
++
++void huck_exec_init(huck_exec_t *ctx, uint8_t slot) {
++    uint16_t len = 0;
++    const char *script = huck_store_get_script(slot, &len);
++    memset(ctx, 0, sizeof(*ctx));
++    ctx->script = script;
++    ctx->len = len;
++    ctx->default_delay_ms = 35;
++}
++
++huck_action_t huck_exec_next(huck_exec_t *ctx) {
++    huck_action_t act = { .type = HUCK_ACT_DONE };
++
++    if (ctx->in_string) {
++        if (ctx->str_pos < ctx->str_end) {
++            uint8_t code = ascii_to_hid(ctx->script[ctx->str_pos++]);
++            act.type = HUCK_ACT_KEY;
++            act.mod = (code & 0x80) ? 0x02 : 0x00;
++            act.keycode = code & 0x7F;
++            act.hold_ms = 15;
++            act.after_ms = 20;
++            return act;
++        }
++        ctx->in_string = false;
++        if (ctx->append_enter) {
++            ctx->append_enter = false;
++            act.type = HUCK_ACT_KEY;
++            act.mod = 0;
++            act.keycode = 0x28; // Enter
++            act.hold_ms = 20;
++            act.after_ms = ctx->default_delay_ms;
++            return act;
++        }
++    }
++
++    while (ctx->pos < ctx->len) {
++        // Read one line.
++        size_t line_start = ctx->pos;
++        while (ctx->pos < ctx->len && ctx->script[ctx->pos] != '\n' && ctx->script[ctx->pos] != '\r') {
++            ctx->pos++;
++        }
++        size_t line_end = ctx->pos;
++        while (ctx->pos < ctx->len && (ctx->script[ctx->pos] == '\n' || ctx->script[ctx->pos] == '\r')) {
++            ctx->pos++;
++        }
++
++        // Trim leading spaces/tabs.
++        while (line_start < line_end && (ctx->script[line_start] == ' ' || ctx->script[line_start] == '\t')) {
++            line_start++;
++        }
++        // Trim trailing spaces/tabs.
++        while (line_end > line_start && (ctx->script[line_end - 1] == ' ' || ctx->script[line_end - 1] == '\t')) {
++            line_end--;
++        }
++        if (line_start >= line_end || ctx->script[line_start] == '#') {
++            continue;
++        }
++
++        // First token.
++        size_t t1_end = line_start;
++        while (t1_end < line_end && ctx->script[t1_end] != ' ' && ctx->script[t1_end] != '\t') {
++            t1_end++;
++        }
++        const char *t1 = ctx->script + line_start;
++        size_t t1_len = t1_end - line_start;
++
++        if (token_eq(t1, t1_len, "REM")) {
++            continue;
++        }
++
++        // Rest of line after first space.
++        size_t rest_start = t1_end;
++        if (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
++            rest_start++;
++        }
++
++        if (token_eq(t1, t1_len, "STRING") || token_eq(t1, t1_len, "STRINGLN")) {
++            ctx->in_string = true;
++            ctx->str_pos = rest_start;
++            ctx->str_end = line_end;
++            ctx->append_enter = token_eq(t1, t1_len, "STRINGLN");
++            return huck_exec_next(ctx);
++        }
++
++        if (token_eq(t1, t1_len, "DELAY")) {
++            while (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
++                rest_start++;
++            }
++            act.type = HUCK_ACT_DELAY;
++            act.after_ms = parse_uint(ctx->script + rest_start, line_end - rest_start);
++            return act;
++        }
++
++        if (token_eq(t1, t1_len, "DEFAULT_DELAY") || token_eq(t1, t1_len, "DEFAULTDELAY")) {
++            while (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
++                rest_start++;
++            }
++            ctx->default_delay_ms = parse_uint(ctx->script + rest_start, line_end - rest_start);
++            continue;
++        }
++
++        // Parse modifier(s) + key (separated by space, '-', or '+').
++        uint8_t mod = 0;
++        uint8_t key = 0;
++        size_t p = line_start;
++        while (p < line_end) {
++            while (p < line_end && (ctx->script[p] == ' ' || ctx->script[p] == '\t' || ctx->script[p] == '-' || ctx->script[p] == '+')) {
++                p++;
++            }
++            if (p >= line_end) {
++                break;
++            }
++            size_t tok_end = p;
++            while (tok_end < line_end && ctx->script[tok_end] != ' ' && ctx->script[tok_end] != '\t' &&
++                   ctx->script[tok_end] != '-' && ctx->script[tok_end] != '+') {
++                tok_end++;
++            }
++            uint8_t m = parse_modifier(ctx->script + p, tok_end - p);
++            if (m != 0) {
++                mod |= m;
++            } else {
++                uint8_t extra = 0;
++                uint8_t k = parse_special_key(ctx->script + p, tok_end - p, &extra);
++                if (k != 0) {
++                    mod |= extra;
++                    key = k;
++                }
++            }
++            p = tok_end;
++        }
++
++        if (mod != 0 || key != 0) {
++            act.type = HUCK_ACT_KEY;
++            act.mod = mod;
++            act.keycode = key;
++            act.hold_ms = 25;
++            act.after_ms = ctx->default_delay_ms;
++            return act;
++        }
++    }
++
++    act.type = HUCK_ACT_DONE;
++    return act;
++}
++
++#endif // PBSYS_CONFIG_STORAGE
 diff --git a/lib/pbio/sys/light.c b/lib/pbio/sys/light.c
 index 1ae5c9f..ecda7ed 100644
 --- a/lib/pbio/sys/light.c
@@ -865,17 +1535,28 @@ index 1ae5c9f..ecda7ed 100644
      // Overlay warnings on ble state on hubs with just one light.
      if (new_warning_color == PBIO_COLOR_TRANSPARENT) {
 diff --git a/lib/pbio/sys/program_stop.c b/lib/pbio/sys/program_stop.c
-index bb4f104..5aa836e 100644
+index bb4f104..25bfd72 100644
 --- a/lib/pbio/sys/program_stop.c
 +++ b/lib/pbio/sys/program_stop.c
-@@ -62,8 +62,8 @@ void pbsys_program_stop_poll(void) {
-     if (btn & PBSYS_CONFIG_HMI_STOP_BUTTON) {
+@@ -63,7 +63,7 @@ void pbsys_program_stop_poll(void) {
          pbsys_status_set(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED);
  
--        // power off when button is held down for 2 seconds
+         // power off when button is held down for 2 seconds
 -        if (pbsys_status_test_debounce(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED, true, 2000)) {
-+        // power off when button is held down for 5 seconds
 +        if (pbsys_status_test_debounce(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED, true, 5000)) {
              pbsys_status_set(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST);
          }
      } else {
+diff --git a/lib/pbio/sys/storage_data.h b/lib/pbio/sys/storage_data.h
+index 55c3aa5..6c83f09 100644
+--- a/lib/pbio/sys/storage_data.h
++++ b/lib/pbio/sys/storage_data.h
+@@ -21,7 +21,7 @@
+  * parts of ::pbsys_storage_settings_t. When the stored version does not match,
+  * the data is erased.
+  */
+-#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0001)
++#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0002)
+ 
+ /**
+  * Information about one code slot.

@@ -1,34 +1,43 @@
-# Huck-OS (SPIKE Hub — USB HID)
+# Huck-OS (SPIKE Hub — LEGO Flipper USB HID)
 
-Firmware dla **LEGO SPIKE Prime Hub (45601)** / **MINDSTORMS Robot Inventor (51515)**: po podłączeniu kablem USB do komputera hub przedstawia się jako standardowa klawiatura **USB HID** (`keyboard`, VID `0x1209`, PID `0x484B`) i otwiera stronę w Windows (`Win+R` → adres → `Enter`).
+Firmware dla **LEGO SPIKE Prime Hub (45601)** / **MINDSTORMS Robot Inventor (51515)** wraz z aplikacją **iOS HuckOS**: hub działa po kablu USB jako programowalna klawiatura **USB HID** (w stylu Flipper Zero / BadUSB) z **5 niezależnymi slotami** przechowywanymi w pamięci flash i konfigurowanymi przez Bluetooth z iPhone'a.
 
-Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja MIT) oraz gałęzi `city-hub-keyboard` z Huck-OS.
+Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja MIT).
 
-**Status: prototyp wygenerowany na bazie Pybricks `922d142e`, wymaga zbudowania w GitHub Actions i przetestowania na fizycznym hubie.** Adres jest na razie wpisany na stałe w `lib/pbio/include/huck.h`: `https://google.com`.
-
-## Przyciski (hub włączony)
+## Przyciski na hubie
 
 | Gest | Działanie | Światło (przycisk środkowy i BT) |
 |---|---|---|
-| nic | czeka (normalne USB Pybricks, Bluetooth wyłączony) | białe |
-| klik środkowego | przełącza tryb klawiatury USB HID (po wykryciu przez PC wpisuje adres raz i wraca do białego) | czerwone |
-| klik w trybie czerwonym | wyłącza tryb klawiatury i przywraca zwykłe USB | białe |
-| przytrzymanie środkowego 2 s lub klik przycisku Bluetooth | tryb aplikacji (BLE + USB Pybricks dla `code.pybricks.com`) | miga na zielono (ciągłe po połączeniu) |
-| przytrzymanie środkowego 5 s | wyłącza hub | miga na niebiesko |
+| Lewo / Prawo | wybiera aktywny slot 1–5 (widać na matrycy 5×5) | — |
+| nic | czeka (zwykłe USB Pybricks, BT wyłączony) | białe |
+| klik środkowego | uruchamia wybrany slot po kablu USB jako klawiaturę HID | czerwone |
+| klik w trybie czerwonym | przerywa i wraca do trybu białego | białe |
+| przytrzymanie 2 s lub przycisk Bluetooth | tryb aplikacji (łączenie z aplikacją iOS HuckOS lub `code.pybricks.com`) | miga na zielono (ciągłe po połączeniu) |
+| przytrzymanie środkowego 5 s | zapisuje sloty do flasha i wyłącza huba | miga na niebiesko |
 
-## Jak działa emulacja klawiatury po kablu USB
+## Obsługiwany język skryptów (DuckyScript)
 
-1. W trybie domyślnym (białym) i aplikacji (zielonym) port USB działa jako standardowe połączenie Pybricks (`USBD_Pybricks_ClassDriver`), dzięki czemu możesz normalnie łączyć się z `code.pybricks.com`.
-2. Po przełączeniu na tryb czerwony (`HUCK_MODE_KEYBOARD`) sterownik `usb_stm32.c` rozłącza na 150 ms stos USB i ponownie inicjalizuje kontroler z deskryptorem **USB HID Boot Keyboard** (`USBD_Huck_HID_ClassDriver`).
-3. Jeśli kabel USB jest już podłączony (lub zostanie podłączony w trybie czerwonym), komputer rozpoznaje standardową klawiaturę USB bez żadnych dodatkowych sterowników.
-4. Po ok. 1,2 s od konfiguracji USB hub wysyła sekwencję: `Win+R` → `https://google.com` → `Enter`, po czym wraca do trybu białego i zwykłego profilu USB.
+Każdy z 5 slotów mieści do 383 znaków skryptu (konfigurowane w aplikacji iOS przez kreator URL / Komend / Skrótów lub ręcznie):
 
-## Instalacja na SPIKE Prime Hub
+- `STRING tekst` — wpisuje tekst
+- `STRINGLN tekst` — wpisuje tekst i wciska `Enter`
+- `DELAY 800` — czeka podaną liczbę milisekund
+- `DEFAULT_DELAY 40` — domyślna przerwa między liniami
+- `GUI r`, `GUI SPACE`, `CTRL SHIFT ESC`, `CTRL ALT t`, `ALT F4`, `CTRL c` — dowolne kombinacje modyfikatorów (`CTRL`, `SHIFT`, `ALT`, `GUI`/`CMD`) i klawiszy (`ENTER`, `SPACE`, `TAB`, `ESC`, `BACKSPACE`, `DELETE`, `UP`/`DOWN`/`LEFT`/`RIGHT`, `F1`–`F12`, `a`–`z`, `0`–`9`)
+- `REM komentarz` / `# komentarz` — komentarz
 
-1. Wrzuć pliki z folderu `huck-os-spikehub/` do nowej gałęzi w repozytorium `Eksemekse-dev/Huck-OS` (np. `spike-hub-keyboard`) i uruchom workflow **Build SPIKE Hub firmware** w zakładce **Actions** (lub poczekaj po pushu).
-2. Pobierz z artefaktu lub wydania `firmware-spike`:
-   - `huck-os-spikehub-f4-pybricks.zip` — dla klasycznego SPIKE Prime / Robot Inventor (STM32F4, prawie wszystkie huby) do wgrania przez [code.pybricks.com](https://code.pybricks.com) (*Install Pybricks Firmware → Advanced → Custom firmware*).
-   - `huck-os-spikehub-h5-pybricks.zip` — dla nowszej rewizji sprzętowej STM32H5.
-   - `huck-os-spikehub-pybricks.zip` — połączona paczka wielowariantowa (3.0.0) dla nowszych narzędzi Pybricks (`pybricksdev`).
+## Domyślne 5 slotów (po pierwszym uruchomieniu)
 
-Powrót do oryginału: przywrócenie oficjalnego firmware w Pybricks Code albo w aplikacji LEGO Education SPIKE.
+1. **Slot 1:** `Win+R` → `https://google.com`
+2. **Slot 2:** `Win+R` → `cmd`
+3. **Slot 3:** `Win+R` → `powershell`
+4. **Slot 4:** `Cmd+Space` → `https://google.com` (macOS)
+5. **Slot 5:** `Ctrl+Shift+Esc` (Menedżer zadań Windows)
+
+## Instalacja
+
+1. **Firmware SPIKE Hub:** pobierz `huck-os-spikehub-f4-pybricks.zip` (dla standardowego SPIKE Prime F4, lub `-h5-` dla nowszej rewizji H5) z wydania [`firmware-spike`](https://github.com/Eksemekse-dev/Huck-OS/releases/tag/firmware-spike) i wgraj przez [code.pybricks.com](https://code.pybricks.com) (*Install Pybricks Firmware → Advanced → Custom firmware*).
+2. **Aplikacja iOS:** pobierz `HuckOS-unsigned.ipa` z wydania [`app`](https://github.com/Eksemekse-dev/Huck-OS/releases/tag/app), podpisz i zainstaluj na iPhonie.
+3. **Parowanie z iPhonem:** przytrzymaj środkowy przycisk na hubie przez 2 s (lub kliknij przycisk Bluetooth), aż dioda zacznie migać na zielono, a następnie w aplikacji **HuckOS → Flipper** naciśnij **Połącz**.
+
+*Uwaga: po zapisaniu nowych skryptów z aplikacji iOS działają one od razu z RAM; aby utrwalić je w pamięci flash na kolejne włączenia, wyłącz huba normalnie przytrzymując środkowy przycisk przez 5 s.*
