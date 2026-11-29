@@ -976,7 +976,7 @@ index 2d2150f..03bfcb4 100644
  #define PBSYS_CONFIG_STATUS_LIGHT_BATTERY           (1)
  #define PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH         (1)
 diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
-index 57eac8d..efd2030 100644
+index 57eac8d..74e2147 100644
 --- a/lib/pbio/sys/hmi_pup.c
 +++ b/lib/pbio/sys/hmi_pup.c
 @@ -12,6 +12,7 @@
@@ -1002,23 +1002,17 @@ index 57eac8d..efd2030 100644
  }
  
  /**
-@@ -219,7 +214,14 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+@@ -219,7 +214,8 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
 -static bool bluetooth_is_enabled(void) {
-+volatile uint8_t huck_mode = HUCK_MODE_IDLE;
-+volatile bool huck_done = false;
-+volatile bool huck_return_to_app = false;
-+volatile uint8_t huck_io_slot = 0;
-+volatile uint8_t huck_last_result = HUCK_RES_NONE;
-+volatile uint8_t huck_last_slot = 0;
 +
 +static __attribute__((unused)) bool bluetooth_is_enabled(void) {
      #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
      return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
      #else
-@@ -248,9 +250,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -248,9 +244,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
      // Used as a local variable in a few places, but the value needs to persist
      // during the async start advertising call.
      static bool should_advertise;
@@ -1035,7 +1029,7 @@ index 57eac8d..efd2030 100644
      pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
  
      // Always start by setting initial connection state indications.
-@@ -298,15 +307,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -298,15 +301,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
              }
  
              // Wait condition: button pressed, program start requested, or connection change.
@@ -1063,7 +1057,7 @@ index 57eac8d..efd2030 100644
              PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
              continue;
          }
-@@ -318,34 +335,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -318,34 +329,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
  
          #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
@@ -1103,7 +1097,7 @@ index 57eac8d..efd2030 100644
              continue;
          }
          #endif // PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
-@@ -363,16 +359,25 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -363,16 +353,25 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
          #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
  
@@ -1136,7 +1130,7 @@ index 57eac8d..efd2030 100644
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
-@@ -388,6 +393,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -388,6 +387,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          pbdrv_button_get_pressed();
      }));
  
@@ -1148,10 +1142,10 @@ index 57eac8d..efd2030 100644
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
 diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
 new file mode 100644
-index 0000000..b635c01
+index 0000000..3fa8bd2
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,545 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine, and parser for SPIKE Hub.
 +
@@ -1412,10 +1406,6 @@ index 0000000..b635c01
 +    pbio_os_request_poll();
 +}
 +
-+bool huck_usb_is_vbus_active(void) {
-+    pbdrv_usb_bcd_t bcd = pbdrv_usb_get_bcd();
-+    return bcd != PBDRV_USB_BCD_NONE;
-+}
 +
 +// DuckyScript parser and keyboard map.
 +static uint8_t ascii_to_hid(char c) {
