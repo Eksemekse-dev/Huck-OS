@@ -1,0 +1,881 @@
+diff --git a/bricks/_common/common.mk b/bricks/_common/common.mk
+index d737e3b..b950c3e 100644
+--- a/bricks/_common/common.mk
++++ b/bricks/_common/common.mk
+@@ -586,6 +586,7 @@ endif
+ SRC_STM32_USB_DEV += $(addprefix lib/pbio/drv/usb/stm32_usbd/,\
+ 	usbd_conf.c \
+ 	usbd_desc.c \
++	usbd_hid_keyboard.c \
+ 	usbd_pybricks.c \
+ 	)
+ 
+diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
+index 683b565..7d0bbe2 100644
+--- a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
++++ b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
+@@ -49,6 +49,7 @@
+ 
+ #include <pbdrv/config.h>
+ #include <pbio/protocol.h>
++#include <huck.h>
+ 
+ #include "usbd_core.h"
+ #include "usbd_conf.h"
+@@ -231,6 +232,57 @@ USBD_DescriptorsTypeDef USBD_Pybricks_Desc = {
+     .GetBOSDescriptor = NULL,
+ };
+ 
++#define HUCK_USB_VID 0x1209
++#define HUCK_USB_PID 0x484B
++
++static const pbdrv_usb_dev_desc_union_t USBD_Huck_DeviceDesc = {
++    .s = {
++        .bLength = sizeof(pbdrv_usb_dev_desc_t),
++        .bDescriptorType = DESC_TYPE_DEVICE,
++        .bcdUSB = 0x0200,
++        .bDeviceClass = 0x00,
++        .bDeviceSubClass = 0x00,
++        .bDeviceProtocol = 0x00,
++        .bMaxPacketSize0 = USB_MAX_EP0_SIZE,
++        .idVendor = HUCK_USB_VID,
++        .idProduct = HUCK_USB_PID,
++        .bcdDevice = 0x0100,
++        .iManufacturer = USBD_IDX_MFC_STR,
++        .iProduct = USBD_IDX_PRODUCT_STR,
++        .iSerialNumber = USBD_IDX_SERIAL_STR,
++        .bNumConfigurations = USBD_MAX_NUM_CONFIGURATION,
++    }
++};
++
++static uint8_t *USBD_Huck_DeviceDescriptor(USBD_SpeedTypeDef speed, uint16_t *length) {
++    UNUSED(speed);
++    *length = sizeof(USBD_Huck_DeviceDesc.s);
++    return (uint8_t *)&USBD_Huck_DeviceDesc;
++}
++
++static uint8_t *USBD_Huck_ProductStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *length) {
++    static uint8_t desc[2 + 2 * (sizeof(HUCK_NAME) - 1)];
++    UNUSED(speed);
++    size_t name_len = sizeof(HUCK_NAME) - 1;
++    desc[0] = (uint8_t)(2 + 2 * name_len);
++    desc[1] = USB_DESC_TYPE_STRING;
++    for (size_t i = 0; i < name_len; i++) {
++        desc[2 + 2 * i] = (uint8_t)HUCK_NAME[i];
++        desc[2 + 2 * i + 1] = 0;
++    }
++    *length = desc[0];
++    return desc;
++}
++
++USBD_DescriptorsTypeDef USBD_Huck_Desc = {
++    .GetDeviceDescriptor = USBD_Huck_DeviceDescriptor,
++    .GetLangIDStrDescriptor = USBD_Pybricks_LangIDStrDescriptor,
++    .GetManufacturerStrDescriptor = USBD_Pybricks_ManufacturerStrDescriptor,
++    .GetProductStrDescriptor = USBD_Huck_ProductStrDescriptor,
++    .GetSerialStrDescriptor = USBD_Pybricks_SerialStrDescriptor,
++    .GetBOSDescriptor = NULL,
++};
++
+ void USBD_Pybricks_Desc_Init(void) {
+     // the same firmware runs on both SPIKE Prime and Robot Inventor so we need
+     // to dynamically set the PID based on the variant
+diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h
+index 6662696..1ecfc36 100644
+--- a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h
++++ b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h
+@@ -7,6 +7,7 @@
+ #include "usbd_def.h"
+ 
+ extern USBD_DescriptorsTypeDef USBD_Pybricks_Desc;
++extern USBD_DescriptorsTypeDef USBD_Huck_Desc;
+ void USBD_Pybricks_Desc_Init(void);
+ 
+ #endif /* _USBD_DESC_H_ */
+diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.c b/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.c
+new file mode 100644
+index 0000000..32581dc
+--- /dev/null
++++ b/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.c
+@@ -0,0 +1,299 @@
++// SPDX-License-Identifier: MIT
++// Huck-OS: USB HID Boot Keyboard class driver for STM32 USBD.
++
++#include <string.h>
++#include <pbio/os.h>
++#include "usbd_ctlreq.h"
++#include "usbd_hid_keyboard.h"
++
++#define HID_DESCRIPTOR_TYPE             0x21U
++#define HID_REPORT_DESC                 0x22U
++
++#define HID_REQ_GET_REPORT              0x01U
++#define HID_REQ_GET_IDLE                0x02U
++#define HID_REQ_GET_PROTOCOL            0x03U
++#define HID_REQ_SET_REPORT              0x09U
++#define HID_REQ_SET_IDLE                0x0AU
++#define HID_REQ_SET_PROTOCOL            0x0BU
++
++#define USB_HID_CONFIG_DESC_SIZ         34U
++#define USB_HID_DESC_SIZ                9U
++#define HID_KEYBOARD_REPORT_DESC_SIZE   45U
++
++typedef enum {
++    HID_IDLE = 0,
++    HID_BUSY,
++} HID_StateTypeDef;
++
++typedef struct {
++    uint32_t Protocol;
++    uint32_t IdleState;
++    uint32_t AltSetting;
++    HID_StateTypeDef state;
++    uint8_t led_report;
++} USBD_HID_Keyboard_HandleTypeDef;
++
++static uint8_t USBD_HID_Keyboard_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx);
++static uint8_t USBD_HID_Keyboard_DeInit(USBD_HandleTypeDef *pdev, uint8_t cfgidx);
++static uint8_t USBD_HID_Keyboard_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req);
++static uint8_t USBD_HID_Keyboard_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum);
++static uint8_t *USBD_HID_Keyboard_GetCfgDesc(uint16_t *length);
++
++USBD_ClassTypeDef USBD_Huck_HID_ClassDriver = {
++    .Init = USBD_HID_Keyboard_Init,
++    .DeInit = USBD_HID_Keyboard_DeInit,
++    .Setup = USBD_HID_Keyboard_Setup,
++    .EP0_TxSent = NULL,
++    .EP0_RxReady = NULL,
++    .DataIn = USBD_HID_Keyboard_DataIn,
++    .DataOut = NULL,
++    .SOF = NULL,
++    .IsoINIncomplete = NULL,
++    .IsoOUTIncomplete = NULL,
++    .GetHSConfigDescriptor = USBD_HID_Keyboard_GetCfgDesc,
++    .GetFSConfigDescriptor = USBD_HID_Keyboard_GetCfgDesc,
++    .GetOtherSpeedConfigDescriptor = USBD_HID_Keyboard_GetCfgDesc,
++    .GetDeviceQualifierDescriptor = NULL,
++};
++
++__ALIGN_BEGIN static uint8_t USBD_HID_Keyboard_CfgDesc[USB_HID_CONFIG_DESC_SIZ] __ALIGN_END = {
++    // Configuration Descriptor
++    0x09,                           // bLength
++    USB_DESC_TYPE_CONFIGURATION,    // bDescriptorType
++    USB_HID_CONFIG_DESC_SIZ, 0x00,  // wTotalLength
++    0x01,                           // bNumInterfaces
++    0x01,                           // bConfigurationValue
++    0x00,                           // iConfiguration
++    0x80,                           // bmAttributes: bus powered
++    0xFA,                           // bMaxPower: 500 mA
++
++    // Interface Descriptor (HID Boot Keyboard)
++    0x09,                           // bLength
++    USB_DESC_TYPE_INTERFACE,        // bDescriptorType
++    0x00,                           // bInterfaceNumber
++    0x00,                           // bAlternateSetting
++    0x01,                           // bNumEndpoints
++    0x03,                           // bInterfaceClass: HID
++    0x01,                           // bInterfaceSubClass: Boot Interface
++    0x01,                           // bInterfaceProtocol: Keyboard
++    0x00,                           // iInterface
++
++    // HID Descriptor
++    0x09,                           // bLength
++    HID_DESCRIPTOR_TYPE,            // bDescriptorType
++    0x11, 0x01,                     // bcdHID: 1.11
++    0x00,                           // bCountryCode
++    0x01,                           // bNumDescriptors
++    HID_REPORT_DESC,                // bDescriptorType: Report
++    HID_KEYBOARD_REPORT_DESC_SIZE, 0x00, // wItemLength
++
++    // Endpoint Descriptor (IN1 Interrupt)
++    0x07,                           // bLength
++    USB_DESC_TYPE_ENDPOINT,         // bDescriptorType
++    USBD_HID_KEYBOARD_EPIN_ADDR,    // bEndpointAddress
++    0x03,                           // bmAttributes: Interrupt
++    USBD_HID_KEYBOARD_EPIN_SIZE, 0x00, // wMaxPacketSize
++    USBD_HID_KEYBOARD_BINTERVAL,    // bInterval (10 ms)
++};
++
++__ALIGN_BEGIN static uint8_t USBD_HID_Keyboard_Desc[USB_HID_DESC_SIZ] __ALIGN_END = {
++    0x09,
++    HID_DESCRIPTOR_TYPE,
++    0x11, 0x01,
++    0x00,
++    0x01,
++    HID_REPORT_DESC,
++    HID_KEYBOARD_REPORT_DESC_SIZE, 0x00,
++};
++
++// Standard 8-byte USB HID Boot Keyboard Report Descriptor:
++// [modifier byte, reserved byte, 6 key codes].
++__ALIGN_BEGIN static uint8_t USBD_HID_Keyboard_ReportDesc[HID_KEYBOARD_REPORT_DESC_SIZE] __ALIGN_END = {
++    0x05, 0x01,       // Usage Page (Generic Desktop)
++    0x09, 0x06,       // Usage (Keyboard)
++    0xA1, 0x01,       // Collection (Application)
++    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
++    0x19, 0xE0,       //   Usage Minimum (Left Control)
++    0x29, 0xE7,       //   Usage Maximum (Right GUI)
++    0x15, 0x00,       //   Logical Minimum (0)
++    0x25, 0x01,       //   Logical Maximum (1)
++    0x75, 0x01,       //   Report Size (1)
++    0x95, 0x08,       //   Report Count (8)
++    0x81, 0x02,       //   Input (Data, Var, Abs)
++    0x95, 0x01,       //   Report Count (1)
++    0x75, 0x08,       //   Report Size (8)
++    0x81, 0x01,       //   Input (Const)
++    0x95, 0x06,       //   Report Count (6)
++    0x75, 0x08,       //   Report Size (8)
++    0x15, 0x00,       //   Logical Minimum (0)
++    0x25, 0x65,       //   Logical Maximum (101)
++    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
++    0x19, 0x00,       //   Usage Minimum (0)
++    0x29, 0x65,       //   Usage Maximum (101)
++    0x81, 0x00,       //   Input (Data, Array)
++    0xC0,             // End Collection
++};
++
++static USBD_HID_Keyboard_HandleTypeDef huck_hid_handle;
++
++static uint8_t USBD_HID_Keyboard_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx) {
++    UNUSED(cfgidx);
++    memset(&huck_hid_handle, 0, sizeof(huck_hid_handle));
++    huck_hid_handle.Protocol = 1U; // Report protocol
++    huck_hid_handle.state = HID_IDLE;
++    pdev->pClassData = &huck_hid_handle;
++
++    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].bInterval = USBD_HID_KEYBOARD_BINTERVAL;
++    (void)USBD_LL_OpenEP(pdev, USBD_HID_KEYBOARD_EPIN_ADDR, USBD_EP_TYPE_INTR, USBD_HID_KEYBOARD_EPIN_SIZE);
++    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].is_used = 1U;
++
++    return USBD_OK;
++}
++
++static uint8_t USBD_HID_Keyboard_DeInit(USBD_HandleTypeDef *pdev, uint8_t cfgidx) {
++    UNUSED(cfgidx);
++    (void)USBD_LL_CloseEP(pdev, USBD_HID_KEYBOARD_EPIN_ADDR);
++    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].is_used = 0U;
++    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].bInterval = 0U;
++    pdev->pClassData = NULL;
++    return USBD_OK;
++}
++
++static uint8_t USBD_HID_Keyboard_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req) {
++    USBD_HID_Keyboard_HandleTypeDef *hhid = (USBD_HID_Keyboard_HandleTypeDef *)pdev->pClassData;
++    static uint8_t empty_report[USBD_HID_KEYBOARD_EPIN_SIZE];
++    uint16_t len = 0U;
++    uint8_t *pbuf = NULL;
++    uint16_t status_info = 0U;
++    uint8_t ret = USBD_OK;
++
++    if (hhid == NULL) {
++        return USBD_FAIL;
++    }
++
++    switch (req->bmRequest & USB_REQ_TYPE_MASK) {
++        case USB_REQ_TYPE_CLASS:
++            switch (req->bRequest) {
++                case HID_REQ_SET_PROTOCOL:
++                    hhid->Protocol = (uint8_t)(req->wValue);
++                    break;
++                case HID_REQ_GET_PROTOCOL:
++                    (void)USBD_CtlSendData(pdev, (uint8_t *)&hhid->Protocol, 1U);
++                    break;
++                case HID_REQ_SET_IDLE:
++                    hhid->IdleState = (uint8_t)(req->wValue >> 8);
++                    break;
++                case HID_REQ_GET_IDLE:
++                    (void)USBD_CtlSendData(pdev, (uint8_t *)&hhid->IdleState, 1U);
++                    break;
++                case HID_REQ_GET_REPORT:
++                    len = MIN(sizeof(empty_report), req->wLength);
++                    (void)USBD_CtlSendData(pdev, empty_report, len);
++                    break;
++                case HID_REQ_SET_REPORT:
++                    if (req->wLength > 0U && req->wLength <= sizeof(hhid->led_report)) {
++                        (void)USBD_CtlPrepareRx(pdev, &hhid->led_report, req->wLength);
++                    }
++                    break;
++                default:
++                    USBD_CtlError(pdev, req);
++                    ret = USBD_FAIL;
++                    break;
++            }
++            break;
++
++        case USB_REQ_TYPE_STANDARD:
++            switch (req->bRequest) {
++                case USB_REQ_GET_STATUS:
++                    if (pdev->dev_state == USBD_STATE_CONFIGURED) {
++                        (void)USBD_CtlSendData(pdev, (uint8_t *)&status_info, 2U);
++                    } else {
++                        USBD_CtlError(pdev, req);
++                        ret = USBD_FAIL;
++                    }
++                    break;
++                case USB_REQ_GET_DESCRIPTOR:
++                    if ((req->wValue >> 8) == HID_REPORT_DESC) {
++                        len = MIN(HID_KEYBOARD_REPORT_DESC_SIZE, req->wLength);
++                        pbuf = USBD_HID_Keyboard_ReportDesc;
++                    } else if ((req->wValue >> 8) == HID_DESCRIPTOR_TYPE) {
++                        len = MIN(USB_HID_DESC_SIZ, req->wLength);
++                        pbuf = USBD_HID_Keyboard_Desc;
++                    } else {
++                        USBD_CtlError(pdev, req);
++                        ret = USBD_FAIL;
++                        break;
++                    }
++                    (void)USBD_CtlSendData(pdev, pbuf, len);
++                    break;
++                case USB_REQ_GET_INTERFACE:
++                    if (pdev->dev_state == USBD_STATE_CONFIGURED) {
++                        (void)USBD_CtlSendData(pdev, (uint8_t *)&hhid->AltSetting, 1U);
++                    } else {
++                        USBD_CtlError(pdev, req);
++                        ret = USBD_FAIL;
++                    }
++                    break;
++                case USB_REQ_SET_INTERFACE:
++                    if (pdev->dev_state == USBD_STATE_CONFIGURED) {
++                        hhid->AltSetting = (uint8_t)(req->wValue);
++                    } else {
++                        USBD_CtlError(pdev, req);
++                        ret = USBD_FAIL;
++                    }
++                    break;
++                case USB_REQ_CLEAR_FEATURE:
++                    break;
++                default:
++                    USBD_CtlError(pdev, req);
++                    ret = USBD_FAIL;
++                    break;
++            }
++            break;
++
++        default:
++            USBD_CtlError(pdev, req);
++            ret = USBD_FAIL;
++            break;
++    }
++
++    return ret;
++}
++
++static uint8_t *USBD_HID_Keyboard_GetCfgDesc(uint16_t *length) {
++    *length = (uint16_t)sizeof(USBD_HID_Keyboard_CfgDesc);
++    return USBD_HID_Keyboard_CfgDesc;
++}
++
++static uint8_t USBD_HID_Keyboard_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
++    UNUSED(epnum);
++    USBD_HID_Keyboard_HandleTypeDef *hhid = (USBD_HID_Keyboard_HandleTypeDef *)pdev->pClassData;
++    if (hhid != NULL) {
++        hhid->state = HID_IDLE;
++    }
++    pbio_os_request_poll();
++    return USBD_OK;
++}
++
++uint8_t USBD_HID_Keyboard_SendReport(USBD_HandleTypeDef *pdev, uint8_t *report, uint16_t len) {
++    USBD_HID_Keyboard_HandleTypeDef *hhid = (USBD_HID_Keyboard_HandleTypeDef *)pdev->pClassData;
++    if (pdev->dev_state != USBD_STATE_CONFIGURED || hhid == NULL) {
++        return USBD_FAIL;
++    }
++    if (hhid->state != HID_IDLE) {
++        return USBD_BUSY;
++    }
++    hhid->state = HID_BUSY;
++    pdev->ep_in[USBD_HID_KEYBOARD_EPIN_ADDR & 0xFU].total_length = len;
++    (void)USBD_LL_Transmit(pdev, USBD_HID_KEYBOARD_EPIN_ADDR, report, len);
++    return USBD_OK;
++}
++
++bool USBD_HID_Keyboard_IsReady(USBD_HandleTypeDef *pdev) {
++    return pdev->dev_state == USBD_STATE_CONFIGURED && pdev->pClassData != NULL;
++}
++
++bool USBD_HID_Keyboard_IsBusy(USBD_HandleTypeDef *pdev) {
++    USBD_HID_Keyboard_HandleTypeDef *hhid = (USBD_HID_Keyboard_HandleTypeDef *)pdev->pClassData;
++    return hhid == NULL || hhid->state != HID_IDLE;
++}
+diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.h b/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.h
+new file mode 100644
+index 0000000..00ac0cc
+--- /dev/null
++++ b/lib/pbio/drv/usb/stm32_usbd/usbd_hid_keyboard.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++// Huck-OS: USB HID Boot Keyboard class driver for STM32 USBD.
++
++#ifndef __USBD_HID_KEYBOARD_H
++#define __USBD_HID_KEYBOARD_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "usbd_ioreq.h"
++
++#define USBD_HID_KEYBOARD_EPIN_ADDR     0x81U
++#define USBD_HID_KEYBOARD_EPIN_SIZE     8U
++#define USBD_HID_KEYBOARD_BINTERVAL     10U
++
++extern USBD_ClassTypeDef USBD_Huck_HID_ClassDriver;
++
++uint8_t USBD_HID_Keyboard_SendReport(USBD_HandleTypeDef *pdev, uint8_t *report, uint16_t len);
++bool USBD_HID_Keyboard_IsReady(USBD_HandleTypeDef *pdev);
++bool USBD_HID_Keyboard_IsBusy(USBD_HandleTypeDef *pdev);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // __USBD_HID_KEYBOARD_H
+diff --git a/lib/pbio/drv/usb/usb_stm32.c b/lib/pbio/drv/usb/usb_stm32.c
+index 2769e6b..eecf235 100644
+--- a/lib/pbio/drv/usb/usb_stm32.c
++++ b/lib/pbio/drv/usb/usb_stm32.c
+@@ -14,6 +14,8 @@
+ #include STM32_HAL_PCD_EX_H
+ #include <usbd_core.h>
+ #include <usbd_desc.h>
++#include <huck.h>
++#include <usbd_hid_keyboard.h>
+ #include <usbd_pybricks.h>
+ 
+ #include <pbio/bluetooth.h>
+@@ -61,6 +63,10 @@ pbio_error_t pbdrv_usb_wait_until_configured(pbio_os_state_t *state) {
+ 
+     PBIO_OS_ASYNC_BEGIN(state);
+ 
++    if (vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE) {
++        goto bcd_done;
++    }
++
+     pbdrv_usb_bcd = PBDRV_USB_BCD_NONE;
+ 
+     // Wait until USB plugged in.
+@@ -182,8 +188,12 @@ pbio_error_t pbdrv_usb_wait_until_configured(pbio_os_state_t *state) {
+     // enable all other USB functions
+     HAL_PCDEx_DeActivateBCD(&hpcd);
+ 
++bcd_done:
++    PBIO_OS_AWAIT_UNTIL(state, !vbus_active || pbdrv_usb_is_ready());
++
+     // USB was unplugged in the middle of all this, so start over.
+     if (!vbus_active) {
++        pbdrv_usb_bcd = PBDRV_USB_BCD_NONE;
+         PBIO_OS_ASYNC_RESET(state);
+         pbio_os_request_poll();
+         return PBIO_ERROR_AGAIN;
+@@ -193,7 +203,7 @@ pbio_error_t pbdrv_usb_wait_until_configured(pbio_os_state_t *state) {
+ }
+ 
+ bool pbdrv_usb_is_ready(void) {
+-    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE;
++    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE && huck_mode != HUCK_MODE_KEYBOARD;
+ }
+ 
+ pbdrv_usb_bcd_t pbdrv_usb_get_bcd(void) {
+@@ -215,6 +225,9 @@ void pbdrv_usb_stm32_handle_otg_fs_irq(void) {
+  */
+ void pbdrv_usb_stm32_handle_vbus_irq(bool active) {
+     vbus_active = active;
++    if (!active) {
++        pbdrv_usb_bcd = PBDRV_USB_BCD_NONE;
++    }
+     pbio_os_request_poll();
+ }
+ 
+@@ -348,6 +361,141 @@ uint32_t pbdrv_usb_rx_read(uint8_t *data, uint32_t size) {
+     return count;
+ }
+ 
++#if !PBDRV_CONFIG_USB_CHARGE_ONLY
++static pbio_os_process_t huck_usb_process;
++static bool huck_usb_is_hid;
++static bool huck_usb_typed;
++
++// US layout key codes. Bit 7 means shift.
++static uint8_t huck_hid_key_code(char c) {
++    if (c >= 'a' && c <= 'z') {
++        return 0x04 + c - 'a';
++    }
++    if (c >= 'A' && c <= 'Z') {
++        return 0x80 | (0x04 + c - 'A');
++    }
++    if (c >= '1' && c <= '9') {
++        return 0x1E + c - '1';
++    }
++    static const char plain[] = "0-=[]\\;'`,./";
++    static const uint8_t plain_codes[] = { 0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38 };
++    static const char shifted[] = ")_+{}|:\"~<>?!@#$%^&*(";
++    static const uint8_t shifted_codes[] = {
++        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
++        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
++    };
++    for (size_t i = 0; plain[i]; i++) {
++        if (plain[i] == c) {
++            return plain_codes[i];
++        }
++    }
++    for (size_t i = 0; shifted[i]; i++) {
++        if (shifted[i] == c) {
++            return 0x80 | shifted_codes[i];
++        }
++    }
++    return 0;
++}
++
++static pbio_error_t huck_usb_process_thread(pbio_os_state_t *state, void *context) {
++    static pbio_os_timer_t timer;
++    static uint8_t report[USBD_HID_KEYBOARD_EPIN_SIZE];
++    static size_t step;
++    static uint8_t phase;
++    static bool want_hid;
++
++    PBIO_OS_ASYNC_BEGIN(state);
++
++    for (;;) {
++        PBIO_OS_AWAIT_UNTIL(state,
++            (huck_usb_is_hid != (huck_mode == HUCK_MODE_KEYBOARD)) ||
++            (huck_usb_is_hid && !huck_usb_typed && vbus_active &&
++             pbdrv_usb_bcd != PBDRV_USB_BCD_NONE && USBD_HID_Keyboard_IsReady(&husbd)));
++
++        // Switch USB device profile when keyboard mode is entered or left.
++        want_hid = (huck_mode == HUCK_MODE_KEYBOARD);
++        if (huck_usb_is_hid != want_hid) {
++            USBD_Stop(&husbd);
++            USBD_DeInit(&husbd);
++            PBIO_OS_AWAIT_MS(state, &timer, 150);
++
++            want_hid = (huck_mode == HUCK_MODE_KEYBOARD);
++            if (want_hid) {
++                USBD_Init(&husbd, &USBD_Huck_Desc, 0);
++                USBD_RegisterClass(&husbd, &USBD_Huck_HID_ClassDriver);
++                huck_usb_typed = false;
++            } else {
++                USBD_Pybricks_Desc_Init();
++                USBD_Init(&husbd, &USBD_Pybricks_Desc, 0);
++                USBD_RegisterClass(&husbd, &USBD_Pybricks_ClassDriver);
++                USBD_Pybricks_RegisterInterface(&husbd, &USBD_Pybricks_fops);
++            }
++            USBD_Start(&husbd);
++            huck_usb_is_hid = want_hid;
++            continue;
++        }
++
++        // Give the host OS time to bind the HID keyboard driver after enumeration.
++        pbio_os_timer_set(&timer, 1200);
++        PBIO_OS_AWAIT_UNTIL(state,
++            pbio_os_timer_is_expired(&timer) ||
++            huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++
++        if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
++            continue;
++        }
++
++        huck_usb_typed = true;
++
++        // Step 0 is Win+R, then one step per character of HUCK_URL, then Enter.
++        for (step = 0; step < sizeof(HUCK_URL) + 1; step++) {
++            for (phase = 0; phase < 2; phase++) {
++                if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
++                    goto done_typing;
++                }
++                memset(report, 0, sizeof(report));
++                if (phase == 0) {
++                    if (step == 0) {
++                        report[0] = 0x08; // left GUI (Win)
++                        report[2] = 0x15; // R
++                    } else if (step == sizeof(HUCK_URL)) {
++                        report[2] = 0x28; // Enter
++                    } else {
++                        uint8_t code = huck_hid_key_code(HUCK_URL[step - 1]);
++                        report[0] = (code & 0x80) ? 0x02 : 0; // left Shift
++                        report[2] = code & 0x7F;
++                    }
++                }
++
++                PBIO_OS_AWAIT_UNTIL(state,
++                    !USBD_HID_Keyboard_IsBusy(&husbd) ||
++                    huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++                if (huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd)) {
++                    goto done_typing;
++                }
++                USBD_HID_Keyboard_SendReport(&husbd, report, sizeof(report));
++                PBIO_OS_AWAIT_UNTIL(state,
++                    !USBD_HID_Keyboard_IsBusy(&husbd) ||
++                    huck_mode != HUCK_MODE_KEYBOARD || !vbus_active || !USBD_HID_Keyboard_IsReady(&husbd));
++
++                // Wait after key press, and wait 800 ms for the Run dialog after Win+R.
++                PBIO_OS_AWAIT_MS(state, &timer, (phase == 0) ? 20 : (step == 0 ? 800 : 30));
++            }
++        }
++
++        PBIO_OS_AWAIT_MS(state, &timer, 500);
++        if (huck_mode == HUCK_MODE_KEYBOARD) {
++            huck_done = true;
++            pbio_os_request_poll();
++        }
++    done_typing:
++        ;
++    }
++
++    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
++}
++#endif // !PBDRV_CONFIG_USB_CHARGE_ONLY
++
+ void pbdrv_usb_init(void) {
+     // Link the driver data structures
+     husbd.pData = &hpcd;
+@@ -356,15 +504,21 @@ void pbdrv_usb_init(void) {
+     #if PBDRV_CONFIG_USB_CHARGE_ONLY
+     USBD_Init(&husbd, NULL, 0);
+     #else
++    huck_usb_is_hid = false;
++    huck_usb_typed = false;
+     USBD_Pybricks_Desc_Init();
+     USBD_Init(&husbd, &USBD_Pybricks_Desc, 0);
+     USBD_RegisterClass(&husbd, &USBD_Pybricks_ClassDriver);
+     USBD_Pybricks_RegisterInterface(&husbd, &USBD_Pybricks_fops);
+     USBD_Start(&husbd);
++    pbio_os_process_start(&huck_usb_process, huck_usb_process_thread, NULL);
+     #endif
+ }
+ 
+ void pbdrv_usb_deinit(void) {
++    #if !PBDRV_CONFIG_USB_CHARGE_ONLY
++    pbio_os_process_make_request(&huck_usb_process, PBIO_OS_PROCESS_REQUEST_TYPE_CANCEL);
++    #endif
+     USBD_Stop(&husbd);
+     USBD_DeInit(&husbd);
+ }
+diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
+new file mode 100644
+index 0000000..be029da
+--- /dev/null
++++ b/lib/pbio/include/huck.h
+@@ -0,0 +1,21 @@
++// Huck-OS: USB HID keyboard mode for the LEGO SPIKE Hub.
++#ifndef HUCK_H
++#define HUCK_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define HUCK_URL "https://google.com"
++#define HUCK_NAME "keyboard"
++
++typedef enum {
++    HUCK_MODE_IDLE,     // Waiting (white light), Pybricks USB, Bluetooth quiet.
++    HUCK_MODE_APP,      // Green blinking, waiting for Pybricks Code (USB + BLE).
++    HUCK_MODE_KEYBOARD, // Red, USB HID keyboard over cable.
++} huck_mode_t;
++
++extern volatile uint8_t huck_mode;
++// Set by the USB HID driver once the address has been typed.
++extern volatile bool huck_done;
++
++#endif // HUCK_H
+diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
+index 57eac8d..8c6e087 100644
+--- a/lib/pbio/sys/hmi_pup.c
++++ b/lib/pbio/sys/hmi_pup.c
+@@ -12,6 +12,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <huck.h>
+ #include <pbdrv/bluetooth.h>
+ #include <pbio/bluetooth.h>
+ #include <pbdrv/led.h>
+@@ -219,7 +220,10 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+     PBIO_OS_ASYNC_END(PBIO_SUCCESS);
+ }
+ 
+-static bool bluetooth_is_enabled(void) {
++volatile uint8_t huck_mode = HUCK_MODE_IDLE;
++volatile bool huck_done = false;
++
++static __attribute__((unused)) bool bluetooth_is_enabled(void) {
+     #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
+     return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
+     #else
+@@ -248,9 +252,14 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+     // Used as a local variable in a few places, but the value needs to persist
+     // during the async start advertising call.
+     static bool should_advertise;
++    static pbio_os_timer_t press_timer;
+ 
+     PBIO_OS_ASYNC_BEGIN(state);
+ 
++    huck_mode = HUCK_MODE_IDLE;
++    huck_done = false;
++    pbio_os_request_poll();
++
+     pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
+ 
+     // Always start by setting initial connection state indications.
+@@ -298,15 +307,22 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+             }
+ 
+             // Wait condition: button pressed, program start requested, or connection change.
+-            pbdrv_button_get_pressed() || pbsys_main_program_start_is_requested() || pbsys_hmi_handle_connection_change;
++            pbdrv_button_get_pressed() || pbsys_main_program_start_is_requested() || pbsys_hmi_handle_connection_change || huck_done;
+         }));
+ 
++        // The address was typed: leave keyboard mode.
++        if (huck_done) {
++            huck_done = false;
++            huck_mode = HUCK_MODE_IDLE;
++            pbio_os_request_poll();
++            pbsys_hmi_handle_connection_change = true;
++        }
++
+         // On setting or closing a connection, start from a clean slate:
+-        // Begin advertising if Bluetooth enabled and there is no host
+-        // connection, otherwise disable.
++        // Begin advertising if in app mode and there is no host connection.
+         if (pbsys_hmi_handle_connection_change) {
+             pbsys_hmi_handle_connection_change = false;
+-            should_advertise = bluetooth_is_enabled() && !pbsys_host_is_connected();
++            should_advertise = (huck_mode == HUCK_MODE_APP) && !pbsys_host_is_connected();
+             PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
+             continue;
+         }
+@@ -318,34 +334,12 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         }
+ 
+         #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
+-        // Handle Bluetooth button press.
++        // Handle Bluetooth button press: toggles app mode (green blinking).
+         if (pbdrv_button_get_pressed() & PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON) {
+-
+-            should_advertise = false;
+-
+-            // Button behavior depends on whether we're already connected.
+-            if (pbsys_host_is_connected()) {
+-
+-                // If already connected, pressing toggles advertising to allow
+-                // for a secondary host connection.
+-                should_advertise = !pbsys_status_test(PBIO_PYBRICKS_STATUS_BLE_ADVERTISING);
+-
+-                // We could be connected to USB and BLE might have been
+-                // configured off previously. So turn back on.
+-                if (!bluetooth_is_enabled()) {
+-                    pbsys_storage_settings_set_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED, true);
+-                }
+-            } else {
+-                // When disconnected, pressing the button toggles Bluetooth enable
+-                // state, and Bluetooth advertising is updated to match.
+-                pbsys_storage_settings_set_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED, !bluetooth_is_enabled());
+-                should_advertise = bluetooth_is_enabled();
+-            }
+-
+-            // Set requested state.
++            huck_mode = (huck_mode == HUCK_MODE_APP) ? HUCK_MODE_IDLE : HUCK_MODE_APP;
++            pbio_os_request_poll();
++            should_advertise = (huck_mode == HUCK_MODE_APP) && !pbsys_host_is_connected();
+             PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
+-
+-            // Go back to wait for button release and other input.
+             continue;
+         }
+         #endif // PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
+@@ -363,16 +357,24 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         }
+         #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
+ 
+-        // On center, attempt to start program.
++        // Center button: a click toggles USB keyboard mode, holding it for two
++        // seconds waits for the app. Keeping it held (5 s) turns the hub off.
+         if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
+-            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
+-            if (err == PBIO_SUCCESS) {
+-                DEBUG_PRINT("Start program with button\n");
+-                break;
++            pbio_os_timer_set(&press_timer, 2000);
++            PBIO_OS_AWAIT_UNTIL(state, !pbdrv_button_get_pressed() || pbio_os_timer_is_expired(&press_timer));
++
++            if (pbio_os_timer_is_expired(&press_timer)) {
++                huck_mode = HUCK_MODE_APP;
++            } else if (huck_mode == HUCK_MODE_IDLE) {
++                huck_mode = HUCK_MODE_KEYBOARD;
+             } else {
+-                DEBUG_PRINT("Requested program not available.\n");
+-                // We can run an animation here to indicate that the program is not available.
++                huck_mode = HUCK_MODE_IDLE;
+             }
++            pbio_os_request_poll();
++
++            should_advertise = (huck_mode == HUCK_MODE_APP) && !pbsys_host_is_connected();
++            PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
++            continue;
+         }
+ 
+         DEBUG_PRINT("No valid action selected, start over.\n");
+@@ -388,6 +390,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         pbdrv_button_get_pressed();
+     }));
+ 
++    huck_mode = HUCK_MODE_IDLE;
++    pbio_os_request_poll();
++
+     // Stop advertising if we are still doing so.
+     DEBUG_PRINT("Stop advertising on HMI exit.\n");
+     PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
+diff --git a/lib/pbio/sys/light.c b/lib/pbio/sys/light.c
+index 1ae5c9f..ecda7ed 100644
+--- a/lib/pbio/sys/light.c
++++ b/lib/pbio/sys/light.c
+@@ -5,6 +5,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include <huck.h>
+ #include <pbdrv/charger.h>
+ #include <pbdrv/config.h>
+ #include <pbdrv/led.h>
+@@ -376,8 +377,25 @@ void pbsys_status_light_poll(void) {
+     pbio_color_t new_ble_color = pbsys_status_light_pattern_next(
+         usb_ble_pattern_state, pbsys_status_light_indication_pattern_ble);
+ 
++    // Huck-OS: red in USB keyboard mode, blinking green while waiting for the app.
++    static uint8_t huck_blink;
++    huck_blink = (huck_blink + 1) % 10;
++    if (huck_mode == HUCK_MODE_KEYBOARD) {
++        new_ble_color = PBIO_COLOR_RED;
++    } else if (huck_mode == HUCK_MODE_APP) {
++        new_ble_color = (pbsys_status_test(PBIO_PYBRICKS_STATUS_BLE_HOST_CONNECTED) ||
++                         pbsys_status_test(PBIO_PYBRICKS_STATUS_USB_HOST_CONNECTED) ||
++                         huck_blink < 5) ?
++            PBIO_COLOR_GREEN : PBIO_COLOR_NONE;
++    } else if (new_ble_color == PBIO_COLOR_TRANSPARENT && !pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING)) {
++        new_ble_color = PBIO_COLOR_WHITE; // on and idle
++    }
++
+ 
+     pbio_color_t new_main_color = new_warning_color;
++    if (new_warning_color == PBIO_COLOR_TRANSPARENT && !pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING)) {
++        new_main_color = new_ble_color;
++    }
+     #if !PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH
+     // Overlay warnings on ble state on hubs with just one light.
+     if (new_warning_color == PBIO_COLOR_TRANSPARENT) {
+diff --git a/lib/pbio/sys/program_stop.c b/lib/pbio/sys/program_stop.c
+index bb4f104..5aa836e 100644
+--- a/lib/pbio/sys/program_stop.c
++++ b/lib/pbio/sys/program_stop.c
+@@ -62,8 +62,8 @@ void pbsys_program_stop_poll(void) {
+     if (btn & PBSYS_CONFIG_HMI_STOP_BUTTON) {
+         pbsys_status_set(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED);
+ 
+-        // power off when button is held down for 2 seconds
+-        if (pbsys_status_test_debounce(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED, true, 2000)) {
++        // power off when button is held down for 5 seconds
++        if (pbsys_status_test_debounce(PBIO_PYBRICKS_STATUS_POWER_BUTTON_PRESSED, true, 5000)) {
+             pbsys_status_set(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST);
+         }
+     } else {

@@ -1,4 +1,4 @@
-name: Build City Hub firmware
+name: Build SPIKE Hub firmware
 
 on:
   push:
@@ -25,9 +25,9 @@ jobs:
           git remote add origin https://github.com/pybricks/pybricks-micropython
           git fetch --depth 1 origin "$PYBRICKS_REF"
           git checkout FETCH_HEAD
-          git apply ../patches/cityhub-keyboard.patch
-          git submodule update --init --depth 1 micropython
-          git -C micropython submodule update --init --depth 1 lib/micropython-lib lib/stm32lib lib/CMSIS_6
+          git apply ../patches/spikehub-keyboard.patch
+          git submodule update --init --checkout --depth 1 micropython lib/btstack lib/STM32_USB_Device_Library lib/umm_malloc
+          git -C micropython submodule update --init --checkout --depth 1 lib/micropython-lib lib/stm32lib lib/CMSIS_6
 
       - name: Install cross-compiler
         run: |
@@ -43,24 +43,21 @@ jobs:
           export MICROPY_GIT_HASH="$(echo ${{ github.sha }} | cut -c1-8)"
           make -j2 -C micropython/mpy-cross
           uv sync --locked --only-group build
-          uv run --no-sync make -j2 -C bricks/cityhub
+          uv run --no-sync make -j2 -C bricks/primehub
 
       - name: Make flashable files
         run: |
           mkdir out
-          # Only the 2.1.0 package is published: code.pybricks.com rejects
-          # the 3.0.0 metadata of the original build output.
-          python3 tools/make_image.py pybricks/bricks/cityhub/build/firmware.zip out
+          python3 tools/make_image.py pybricks/bricks out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: huck-os-cityhub-firmware
+          name: huck-os-spikehub-firmware
           path: out/*
 
-      # The iOS app downloads the image from this release.
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view firmware >/dev/null 2>&1 || gh release create firmware --prerelease --target "$GITHUB_SHA" --title "City Hub firmware" --notes "Najnowszy build firmware."
-          gh release upload firmware out/huck-os-cityhub.bin out/huck-os-pybricks.zip --clobber
+          gh release view firmware-spike >/dev/null 2>&1 || gh release create firmware-spike --prerelease --target "$GITHUB_SHA" --title "SPIKE Hub firmware" --notes "Najnowszy build firmware USB HID dla SPIKE Prime Hub."
+          gh release upload firmware-spike out/* --clobber
