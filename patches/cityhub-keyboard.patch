@@ -20,7 +20,7 @@ index e67cb89..92aaf2d 100644
      uint8_t buf[32];
  
 diff --git a/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c b/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c
-index 20171ee..263dc05 100644
+index 20171ee..82e4476 100644
 --- a/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c
 +++ b/lib/pbio/drv/bluetooth/bluetooth_stm32_cc2640.c
 @@ -38,6 +38,7 @@
@@ -157,15 +157,20 @@ index 20171ee..263dc05 100644
      // If we were set to initiate pairing because we bonded with a peripheral
      // previously, unset it to avoid trying to bond with a PC host on connect.
      if (bond_auth_mode_last != GAPBOND_PAIRING_MODE_NO_PAIRING) {
-@@ -314,6 +427,7 @@ pbio_error_t pbdrv_bluetooth_start_advertising_func(pbio_os_state_t *state, void
+@@ -314,9 +427,11 @@ pbio_error_t pbdrv_bluetooth_start_advertising_func(pbio_os_state_t *state, void
      // ignoring response data
  
      // make discoverable
 +make_discoverable:
  
      PBIO_OS_AWAIT_WHILE(state, write_xfer_size);
-     GAP_makeDiscoverable(ADV_IND, GAP_INITIATOR_ADDR_TYPE_PRIVATE_NON_RESOLVE, NULL,
-@@ -385,6 +499,115 @@ pbio_error_t pbdrv_bluetooth_send_pybricks_value_notification(pbio_os_state_t *s
+-    GAP_makeDiscoverable(ADV_IND, GAP_INITIATOR_ADDR_TYPE_PRIVATE_NON_RESOLVE, NULL,
++    GAP_makeDiscoverable(ADV_IND, huck_mode == HUCK_MODE_KEYBOARD ?
++        GAP_INITIATOR_ADDR_TYPE_STATIC : GAP_INITIATOR_ADDR_TYPE_PRIVATE_NON_RESOLVE, NULL,
+         GAP_CHANNEL_MAP_ALL, GAP_FILTER_POLICY_SCAN_ANY_CONNECT_ANY);
+     PBIO_OS_AWAIT_UNTIL(state, hci_command_complete);
+     // ignoring response data
+@@ -385,6 +500,115 @@ pbio_error_t pbdrv_bluetooth_send_pybricks_value_notification(pbio_os_state_t *s
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
@@ -281,7 +286,7 @@ index 20171ee..263dc05 100644
  pbio_error_t pbdrv_bluetooth_peripheral_scan_and_connect_func(pbio_os_state_t *state, void *context) {
      pbio_bluetooth_peripheral_t *peri = context;
  
-@@ -895,6 +1118,16 @@ static void read_by_type_response_uuid16(uint16_t connection_handle,
+@@ -895,6 +1119,16 @@ static void read_by_type_response_uuid16(uint16_t connection_handle,
      attReadByTypeRsp_t rsp;
      uint8_t buf[ATT_MTU_SIZE - 2];
  
@@ -298,7 +303,7 @@ index 20171ee..263dc05 100644
      pbio_set_uint16_le(&buf[0], attr_handle);
      buf[2] = property_flags;
      pbio_set_uint16_le(&buf[3], attr_handle + 1);
-@@ -910,6 +1143,16 @@ static void read_by_type_response_uuid128(uint16_t connection_handle,
+@@ -910,6 +1144,16 @@ static void read_by_type_response_uuid128(uint16_t connection_handle,
      attReadByTypeRsp_t rsp;
      uint8_t buf[ATT_MTU_SIZE - 2];
  
@@ -315,7 +320,7 @@ index 20171ee..263dc05 100644
      pbio_set_uint16_le(&buf[0], attr_handle);
      buf[2] = property_flags;
      pbio_set_uint16_le(&buf[3], attr_handle + 1);
-@@ -958,7 +1201,7 @@ static void handle_event(uint8_t *packet) {
+@@ -958,7 +1202,7 @@ static void handle_event(uint8_t *packet) {
                      // Reply with what we can receive. The client applies the
                      // minimum of that and its own size itself.
                      attExchangeMTURsp_t rsp;
@@ -324,7 +329,7 @@ index 20171ee..263dc05 100644
                      ATT_ExchangeMTURsp(connection_handle, &rsp);
  
                      DEBUG_PRINT("MTU req on %04X: client %d, ours %d\n",
-@@ -967,7 +1210,7 @@ static void handle_event(uint8_t *packet) {
+@@ -967,7 +1211,7 @@ static void handle_event(uint8_t *packet) {
                      // REVISIT: Just saving the main connection MTU for now.
                      // If we allow multiple connections, this will need to be
                      // changed.
@@ -333,7 +338,7 @@ index 20171ee..263dc05 100644
                          conn_mtu = MIN(client_mtu, PBDRV_CONFIG_BLUETOOTH_MAX_MTU_SIZE);
                          // This exchange only tells the central what we accept.
                          // The chip applies the size it may send only for an
-@@ -1003,7 +1246,7 @@ static void handle_event(uint8_t *packet) {
+@@ -1003,7 +1247,7 @@ static void handle_event(uint8_t *packet) {
                      uint16_t end_handle = (data[9] << 8) | data[8];
                      uint16_t type = (data[11] << 8) | data[10];
  
@@ -342,7 +347,7 @@ index 20171ee..263dc05 100644
  
                      DBG("s %04X t %04X", start_handle, type);
                      switch (type) {
-@@ -1034,12 +1277,24 @@ static void handle_event(uint8_t *packet) {
+@@ -1034,12 +1278,24 @@ static void handle_event(uint8_t *packet) {
                                  read_by_type_response_uuid128(connection_handle, pybricks_service_handle + 4,
                                      GATT_PROP_READ,
                                      pbio_pybricks_hub_capabilities_char_uuid);
@@ -368,7 +373,7 @@ index 20171ee..263dc05 100644
                                  ATT_ErrorRsp(connection_handle, &rsp);
                              }
                              break;
-@@ -1047,7 +1302,7 @@ static void handle_event(uint8_t *packet) {
+@@ -1047,7 +1303,7 @@ static void handle_event(uint8_t *packet) {
                          case DEVICE_NAME_UUID: {
                              attReadByTypeRsp_t rsp;
                              uint8_t buf[ATT_MTU_SIZE - 2];
@@ -377,7 +382,7 @@ index 20171ee..263dc05 100644
                              uint8_t hub_name_len = strlen(hub_name);
  
                              pbio_set_uint16_le(&buf[0], gap_service_handle + 2);
-@@ -1089,11 +1344,13 @@ static void handle_event(uint8_t *packet) {
+@@ -1089,11 +1345,13 @@ static void handle_event(uint8_t *packet) {
                  case ATT_EVENT_READ_REQ: {
                      uint16_t handle = (data[7] << 8) | data[6];
  
@@ -393,7 +398,7 @@ index 20171ee..263dc05 100644
                          uint8_t hub_name_len = strlen(hub_name);
                          memcpy(&buf[0], hub_name, hub_name_len);
                          rsp.len = hub_name_len;
-@@ -1103,7 +1360,7 @@ static void handle_event(uint8_t *packet) {
+@@ -1103,7 +1361,7 @@ static void handle_event(uint8_t *packet) {
                          attReadRsp_t rsp;
                          uint8_t buf[ATT_MTU_SIZE - 1];
  
@@ -402,10 +407,20 @@ index 20171ee..263dc05 100644
                          rsp.len = 2;
                          rsp.pValue = buf;
                          ATT_ReadRsp(connection_handle, &rsp);
-@@ -1167,6 +1424,20 @@ static void handle_event(uint8_t *packet) {
-                 }
-                 break;
- 
+@@ -1162,7 +1420,25 @@ static void handle_event(uint8_t *packet) {
+                         rsp.pValue = buf;
+                         ATT_ReadRsp(connection_handle, &rsp);
+                     } else {
+-                        DBG("unhandled read req: %04X", handle);
++                        attErrorRsp_t rsp;
++                        rsp.reqOpcode = ATT_READ_REQ;
++                        rsp.handle = handle;
++                        rsp.errCode = ATT_ERR_READ_NOT_PERMITTED;
++                        ATT_ErrorRsp(connection_handle, &rsp);
++                    }
++                }
++                break;
++
 +                case ATT_EVENT_READBLOBREQ: {
 +                    uint16_t handle = (data[7] << 8) | data[6];
 +                    uint16_t offset = (data[9] << 8) | data[8];
@@ -416,14 +431,10 @@ index 20171ee..263dc05 100644
 +                        rsp.handle = handle;
 +                        rsp.errCode = ATT_ERR_ATTR_NOT_LONG;
 +                        ATT_ErrorRsp(connection_handle, &rsp);
-+                    }
-+                }
-+                break;
-+
-                 case ATT_EVENT_READ_BY_GRP_TYPE_REQ: {
-                     uint16_t start_handle = (data[7] << 8) | data[6];
-                     uint16_t end_handle = (data[9] << 8) | data[8];
-@@ -1221,6 +1492,17 @@ static void handle_event(uint8_t *packet) {
+                     }
+                 }
+                 break;
+@@ -1221,6 +1497,17 @@ static void handle_event(uint8_t *packet) {
                                  rsp.pDataList = buf;
                                  rsp.dataLen = 20;
                                  ATT_ReadByGrpTypeRsp(connection_handle, &rsp);
@@ -441,29 +452,40 @@ index 20171ee..263dc05 100644
                              } else {
                                  attErrorRsp_t rsp;
  
-@@ -1258,6 +1540,12 @@ static void handle_event(uint8_t *packet) {
+@@ -1258,6 +1545,12 @@ static void handle_event(uint8_t *packet) {
                          err = PBIO_PYBRICKS_ERROR_OK;
                          DBG("noti: %d", pybricks_notify_en);
                          pbio_bluetooth_host_connection_changed();
 +                    } else if (char_handle == hid_service_handle + HID_REPORT_CCCD) {
 +                        hid_notify_en = data[10] & 1;
-+                        pbio_os_timer_set(&hid_link_timer, 1500);
++                        pbio_os_timer_set(&hid_link_timer, 3000);
 +                        err = PBIO_PYBRICKS_ERROR_OK;
 +                    } else if (char_handle == hid_service_handle + HID_CONTROL_VALUE) {
 +                        err = PBIO_PYBRICKS_ERROR_OK;
                      } else {
                          DBG("unhandled write req: %04X", char_handle);
                      }
-@@ -1318,6 +1606,8 @@ static void handle_event(uint8_t *packet) {
+@@ -1318,6 +1611,8 @@ static void handle_event(uint8_t *packet) {
                          DBG("link: %04x", conn_handle);
                          // assume minimum MTU until we get an exchange MTU request
                          conn_mtu = ATT_MTU_SIZE;
 +                        hid_link_reset();
-+                        pbio_os_timer_set(&hid_link_timer, 8000);
++                        pbio_os_timer_set(&hid_link_timer, 25000);
                          DEBUG_PRINT("link established %04X, mtu %d\n", conn_handle, conn_mtu);
  
                          // Establishing the link implicitly stops advertising.
-@@ -1353,6 +1643,7 @@ static void handle_event(uint8_t *packet) {
+@@ -1341,7 +1636,9 @@ static void handle_event(uint8_t *packet) {
+                             .connLatency = 0,
+                             .connTimeout = 500, // 500 * 10 ms = 5 s
+                         };
+-                        GAP_UpdateLinkParamReq(&req);
++                        if (huck_mode != HUCK_MODE_KEYBOARD) {
++                            GAP_UpdateLinkParamReq(&req);
++                        }
+                     } else if (data[12] == GAP_PROFILE_CENTRAL) {
+                         // we currently only allow connection to one LEGO Powered Up remote peripheral
+                         peri->con_handle = (data[11] << 8) | data[10];
+@@ -1353,6 +1650,7 @@ static void handle_event(uint8_t *packet) {
                      if (conn_handle == connection_handle) {
                          conn_handle = NO_CONNECTION;
                          pybricks_notify_en = false;
@@ -471,7 +493,7 @@ index 20171ee..263dc05 100644
                          pbio_bluetooth_host_connection_changed();
                      } else if (peri->con_handle == connection_handle) {
                          peri->con_handle = NO_CONNECTION;
-@@ -1403,6 +1694,13 @@ static void handle_event(uint8_t *packet) {
+@@ -1403,6 +1701,13 @@ static void handle_event(uint8_t *packet) {
                  case GAP_BOND_ERR_OFFSET + GAP_AUTHENTICATION_COMPLETE_EVENT:
                      DEBUG_PRINT("Auth complete: 0x%04X %d\n", event_code, status);
                      bond_auth_err = status;
@@ -479,13 +501,13 @@ index 20171ee..263dc05 100644
 +                    // so also type some time after the link is secured.
 +                    if (status == bleSUCCESS && connection_handle == conn_handle) {
 +                        if (!hid_notify_en) {
-+                            pbio_os_timer_set(&hid_link_timer, 5000);
++                            pbio_os_timer_set(&hid_link_timer, 10000);
 +                        }
 +                    }
                      break;
  
                  case HCI_COMMAND_STATUS: {
-@@ -1626,7 +1924,7 @@ static pbio_error_t gap_init(pbio_os_state_t *state, void *context) {
+@@ -1626,7 +1931,7 @@ static pbio_error_t gap_init(pbio_os_state_t *state, void *context) {
      // due to particular behaviors of some peripherals, combined with the
      // random address used by Pybricks. Bonding takes only a few seconds, so we
      // just always clear the bond information if there is any, and start over.
@@ -494,7 +516,7 @@ index 20171ee..263dc05 100644
          DEBUG_PRINT("Old bond count: %d\n", read_buf[12]);
  
          // Erase all bonds stored on Bluetooth chip. We can also erase local
-@@ -1823,6 +2121,44 @@ static pbio_error_t init_pybricks_service(pbio_os_state_t *state, void *context)
+@@ -1823,6 +2128,44 @@ static pbio_error_t init_pybricks_service(pbio_os_state_t *state, void *context)
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
@@ -539,7 +561,7 @@ index 20171ee..263dc05 100644
  void pbdrv_bluetooth_controller_reset_hard(void) {
      pybricks_notify_en = false;
      exchange_mtu_rsp_pending = false;
-@@ -1870,6 +2206,7 @@ pbio_error_t pbdrv_bluetooth_controller_initialize(pbio_os_state_t *state, pbio_
+@@ -1870,6 +2213,7 @@ pbio_error_t pbdrv_bluetooth_controller_initialize(pbio_os_state_t *state, pbio_
          gap_init,
          init_device_information_service,
          init_pybricks_service,
