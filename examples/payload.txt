@@ -1,0 +1,4 @@
+REM Fioletowa dioda - przyklad aplikacji C / DuckyScript
+GUI r
+DELAY 800
+STRINGLN powershell -NoExit -Command "Write-Host "[HuckOS] Aplikacja Slot 2: Miganie fioletowa dioda na SPIKE Hub" -ForegroundColor Magenta"

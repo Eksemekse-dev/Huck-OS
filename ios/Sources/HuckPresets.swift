@@ -94,6 +94,11 @@ enum HuckPresets {
 
     static let all: [HuckPreset] = [
         HuckPreset(
+            title: "Fioletowa dioda (Purple Blink)",
+            subtitle: "Przykładowa aplikacja: fioletowy wskaźnik na hubie",
+            script: "GUI r\nDELAY 800\nSTRINGLN powershell -NoExit -Command \"Write-Host '[HuckOS] Aplikacja Slot: Miganie fioletowa dioda na SPIKE Hub' -ForegroundColor Magenta\""
+        ),
+        HuckPreset(
             title: "Otwórz stronę (Windows)",
             subtitle: "Win+R → https://google.com → Enter",
             script: "GUI r\nDELAY 800\nSTRINGLN https://google.com"
