@@ -192,8 +192,8 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         guard isConnected, let controlChar else { return }
         let cDelay = UInt8(clamping: max(1, min(100, charDelayMs)))
         let kHold = UInt8(clamping: max(1, min(50, keyHoldMs)))
-        typingSpeedMs = Int(cDelay)
-        keyHoldMs = Int(kHold)
+        self.typingSpeedMs = Int(cDelay)
+        self.keyHoldMs = Int(kHold)
 
         enqueueWrite(controlChar, Data([0x07, cDelay, kHold])) { [weak self] in
             self?.statusMessage = "Ustawiono szybkość: \(cDelay) ms / znak"
