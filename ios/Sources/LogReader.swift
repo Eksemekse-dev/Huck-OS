@@ -14,11 +14,13 @@ final class LogReader: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     private var peripheral: CBPeripheral?
     private var lines: [String] = []
     private var watchdog: Timer?
+    private var retries = 0
 
     func start() {
         busy = true
         text = ""
         lines = []
+        retries = 0
         status = "Szukam huba (ma migać na zielono)…"
         central = CBCentralManager(delegate: self, queue: .main)
         restartWatchdog()
@@ -37,7 +39,8 @@ final class LogReader: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         status = message
         watchdog?.invalidate()
         if !lines.isEmpty {
-            text = "czas zdarzenie status dl a b c\n" + lines.joined(separator: "\n")
+            // The result is part of the text, so it travels with a shared log.
+            text = "czas zdarzenie status dl a b c\n" + lines.joined(separator: "\n") + "\nkoniec: \(message)"
         }
         central?.stopScan()
         if let peripheral { central?.cancelPeripheralConnection(peripheral) }
@@ -91,14 +94,22 @@ final class LogReader: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     }
 
     func peripheral(_ found: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        if error != nil { return finish("Błąd zapisu") }
+        if let error { return finish("Błąd zapisu: \(error.localizedDescription)") }
         found.readValue(for: characteristic)
     }
 
     func peripheral(_ found: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, let data = characteristic.value else { return finish("Błąd odczytu") }
+        if let error {
+            // The cursor on the hub has moved on, so read the log again.
+            guard retries < 3 else { return finish("Błąd odczytu: \(error.localizedDescription)") }
+            retries += 1
+            lines = []
+            found.writeValue(Data([0]), for: characteristic, type: .withResponse)
+            return
+        }
+        guard let data = characteristic.value else { return finish("Pusta odpowiedź") }
         if data.count < 12 {
-            return finish(lines.isEmpty ? "Log jest pusty" : "Odczytano wpisów: \(lines.count)")
+            return finish(lines.isEmpty ? "Log jest pusty" : "Odczytano wierszy: \(lines.count), ponowień: \(retries)")
         }
         let b = [UInt8](data)
         func word(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
