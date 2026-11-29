@@ -1,5 +1,5 @@
-import CoreBluetooth
 import Foundation
+import CoreBluetooth
 
 final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     enum ConnectionState: Equatable {
@@ -9,120 +9,122 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         case ready
     }
 
-    @Published var connectionState: ConnectionState = .disconnected
-    @Published var statusMessage = "Rozłączono"
-    @Published var hubName = "SPIKE Hub"
-    @Published var selectedSlot = 0
-    @Published var hubMode: UInt8 = 0
-    @Published var usbConnected = false
-    @Published var lastResult: UInt8 = 0
-    @Published var lastSlot = 0
-    @Published var maxScriptBytes = 383
-    @Published var slots: [String] = Array(repeating: "", count: 5)
-    @Published var busy = false
-
-    private let pybricksService = CBUUID(string: "C5F50001-8280-46DA-89F4-6D8051E4AEEF")
+    private let pybricksService = CBUUID(string: "c5f50001-8280-46da-89f4-6d8051e4aeef")
     private let huckServiceUUID = CBUUID(string: "8E3F0001-5A1C-4B7E-9D2A-48756B4F5300")
     private let statusCharUUID = CBUUID(string: "8E3F0002-5A1C-4B7E-9D2A-48756B4F5300")
     private let controlCharUUID = CBUUID(string: "8E3F0003-5A1C-4B7E-9D2A-48756B4F5300")
     private let payloadCharUUID = CBUUID(string: "8E3F0004-5A1C-4B7E-9D2A-48756B4F5300")
 
-    private var central: CBCentralManager?
+    private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var statusChar: CBCharacteristic?
     private var controlChar: CBCharacteristic?
     private var payloadChar: CBCharacteristic?
 
+    private var watchdog: Timer?
+    private var statusPollTimer: Timer?
+
     private var writeQueue: [(CBCharacteristic, Data)] = []
     private var isWriting = false
     private var onWriteQueueEmpty: (() -> Void)?
+
     private var syncQueue: [Int] = []
     private var readingSlot: Int?
-    private var watchdog: Timer?
-    private var statusPollTimer: Timer?
+
+    @Published var connectionState: ConnectionState = .disconnected
+    @Published var hubName = "SPIKE Hub"
+    @Published var statusMessage = "Nie połączono"
+    @Published var selectedSlot = 0
+    @Published var hubMode: UInt8 = 0
+    @Published var usbConnected = false
+    @Published var lastResult: UInt8 = 0
+    @Published var lastSlot = 0
+    @Published var busy = false
+    @Published var maxScriptBytes = 383
+    @Published var typingSpeedMs: Int = 12
+    @Published var keyHoldMs: Int = 4
+
+    @Published var slots: [String] = [
+        "GUI r\nDELAY 800\nSTRINGLN https://google.com",
+        "GUI r\nDELAY 800\nSTRINGLN cmd",
+        "GUI r\nDELAY 800\nSTRINGLN powershell",
+        "GUI SPACE\nDELAY 500\nSTRINGLN https://google.com",
+        "CTRL SHIFT ESC",
+    ]
+
+    @Published var slotIcons: [Int: [UInt8]] = [
+        0: HuckPresets.defaultIcons[0],
+        1: HuckPresets.defaultIcons[1],
+        2: HuckPresets.defaultIcons[2],
+        3: HuckPresets.defaultIcons[3],
+        4: HuckPresets.defaultIcons[4],
+    ]
 
     var isConnected: Bool {
         connectionState == .ready
     }
 
-    var modeDescription: String {
-        switch hubMode {
-        case 0: return "Bezczynny (białe)"
-        case 1: return "Tryb aplikacji (zielone)"
-        case 2: return "Klawiatura USB (czerwone)"
-        default: return "Nieznany"
-        }
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: nil)
     }
 
-    var lastResultDescription: String {
-        switch lastResult {
-        case 0: return "Brak"
-        case 1: return "Wysłano OK (Slot \(lastSlot + 1))"
-        case 2: return "Przerwano (Slot \(lastSlot + 1))"
-        case 3: return "Pusty skrypt (Slot \(lastSlot + 1))"
-        default: return "Kod \(lastResult)"
-        }
-    }
-
-    func connect() {
+    func startScan() {
         disconnect()
+        guard central.state == .poweredOn else {
+            statusMessage = "Włącz Bluetooth w telefonie"
+            return
+        }
         connectionState = .scanning
-        statusMessage = "Szukam huba (ma migać na zielono)…"
-        central = CBCentralManager(delegate: self, queue: .main)
-        startWatchdog("Nie znaleziono huba. Przytrzymaj środkowy przycisk 2 s lub kliknij Bluetooth.")
+        statusMessage = "Szukam huba w trybie aplikacji (zielona dioda)…"
+        central.scanForPeripherals(withServices: [pybricksService])
+        startWatchdog("Nie znaleziono huba. Włącz hub i przytrzymaj środkowy przycisk przez 2 s (miga zielono).")
     }
 
     func disconnect() {
         watchdog?.invalidate()
+        watchdog = nil
         statusPollTimer?.invalidate()
-        writeQueue.removeAll()
-        syncQueue.removeAll()
-        isWriting = false
-        onWriteQueueEmpty = nil
-        readingSlot = nil
-        busy = false
-
+        statusPollTimer = nil
         central?.stopScan()
         if let peripheral {
             central?.cancelPeripheralConnection(peripheral)
         }
         peripheral = nil
-        central = nil
         statusChar = nil
         controlChar = nil
         payloadChar = nil
+        writeQueue.removeAll()
+        isWriting = false
+        onWriteQueueEmpty = nil
+        syncQueue.removeAll()
+        readingSlot = nil
         connectionState = .disconnected
-        statusMessage = "Rozłączono"
+        busy = false
     }
 
     func refreshStatus() {
-        guard let peripheral, let statusChar else { return }
-        peripheral.readValue(for: statusChar)
+        guard let statusChar, isConnected, !busy else { return }
+        peripheral?.readValue(for: statusChar)
     }
 
-    func selectSlotOnHub(_ slot: Int) {
-        guard slot >= 0, slot < 5 else { return }
+    func selectSlot(_ slot: Int, completion: (() -> Void)? = nil) {
+        guard isConnected, let controlChar, slot >= 0, slot < 5 else { return }
         selectedSlot = slot
-        guard let controlChar, isConnected else { return }
-        enqueueWrite(controlChar, Data([0x01, UInt8(slot)])) { [weak self] in
-            self?.refreshStatus()
+        enqueueWrite(controlChar, Data([0x01, UInt8(slot)])) {
+            completion?()
         }
     }
 
-    func saveSlot(_ slot: Int, script: String, completion: (() -> Void)? = nil) {
+    func saveSlot(_ slot: Int, script: String, icon: [UInt8]? = nil, completion: (() -> Void)? = nil) {
         guard isConnected, let controlChar, let payloadChar, slot >= 0, slot < 5 else { return }
-        var bytes = Array(script.utf8)
-        if bytes.count > maxScriptBytes {
-            bytes = Array(bytes.prefix(maxScriptBytes))
-        }
-        let normalized = String(bytes: bytes, encoding: .utf8) ?? ""
-        slots[slot] = normalized
         busy = true
         statusMessage = "Zapisuję Slot \(slot + 1)…"
+        slots[slot] = script
 
+        let bytes = Array(script.utf8)
         let total = UInt16(bytes.count)
-        let maxWrite = max(peripheral?.maximumWriteValueLength(for: .withResponse) ?? 20, 20)
-        let chunkLimit = min(max(maxWrite - 5, 15), 180)
+        let chunkLimit = 180
 
         if bytes.isEmpty {
             let pkt = Data([UInt8(slot), 0, 0, 0, 0])
@@ -145,6 +147,13 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
             }
         }
 
+        if let icon, icon.count >= 5 {
+            slotIcons[slot] = Array(icon.prefix(5))
+            var iconPkt = Data([0x06, UInt8(slot)])
+            iconPkt.append(contentsOf: icon.prefix(5))
+            enqueueWrite(controlChar, iconPkt)
+        }
+
         enqueueWrite(controlChar, Data([0x01, UInt8(slot)])) { [weak self] in
             self?.busy = false
             self?.statusMessage = "Zapisano Slot \(slot + 1) (\(bytes.count) B)"
@@ -153,8 +162,47 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
 
-    func saveAndRunSlot(_ slot: Int, script: String) {
-        saveSlot(slot, script: script) { [weak self] in
+    func clearSlot(_ slot: Int, completion: (() -> Void)? = nil) {
+        guard isConnected, let controlChar, slot >= 0, slot < 5 else { return }
+        busy = true
+        statusMessage = "Czyszczę Slot \(slot + 1)…"
+        slots[slot] = ""
+        slotIcons[slot] = [0x00, 0x00, 0x00, 0x00, 0x00]
+
+        enqueueWrite(controlChar, Data([0x05, UInt8(slot)])) { [weak self] in
+            self?.busy = false
+            self?.statusMessage = "Slot \(slot + 1) został wyczyszczony"
+            self?.refreshStatus()
+            completion?()
+        }
+    }
+
+    func setSlotIcon(slot: Int, rows: [UInt8], completion: (() -> Void)? = nil) {
+        guard isConnected, let controlChar, slot >= 0, slot < 5, rows.count >= 5 else { return }
+        let clean = Array(rows.prefix(5))
+        slotIcons[slot] = clean
+        var pkt = Data([0x06, UInt8(slot)])
+        pkt.append(contentsOf: clean)
+        enqueueWrite(controlChar, pkt) {
+            completion?()
+        }
+    }
+
+    func setTypingSpeed(charDelayMs: Int, keyHoldMs: Int, completion: (() -> Void)? = nil) {
+        guard isConnected, let controlChar else { return }
+        let cDelay = UInt8(clamping: max(1, min(100, charDelayMs)))
+        let kHold = UInt8(clamping: max(1, min(50, keyHoldMs)))
+        typingSpeedMs = Int(cDelay)
+        keyHoldMs = Int(kHold)
+
+        enqueueWrite(controlChar, Data([0x07, cDelay, kHold])) { [weak self] in
+            self?.statusMessage = "Ustawiono szybkość: \(cDelay) ms / znak"
+            completion?()
+        }
+    }
+
+    func saveAndRunSlot(_ slot: Int, script: String, icon: [UInt8]? = nil) {
+        saveSlot(slot, script: script, icon: icon) { [weak self] in
             self?.triggerSlot(slot)
         }
     }
@@ -236,7 +284,6 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     // MARK: - CBCentralManagerDelegate
-
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
@@ -284,7 +331,6 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     // MARK: - CBPeripheralDelegate
-
     func peripheral(_ found: CBPeripheral, didDiscoverServices error: Error?) {
         guard let service = found.services?.first(where: { $0.uuid == huckServiceUUID }) else {
             disconnect()
@@ -351,9 +397,22 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
             if maxLen > 1 {
                 maxScriptBytes = maxLen - 1
             }
+            if data.count >= 10 {
+                if b[8] > 0 { typingSpeedMs = Int(b[8]) }
+                if b[9] > 0 { keyHoldMs = Int(b[9]) }
+            }
+        } else if characteristic.uuid == controlCharUUID, data.count >= 10 {
+            let b = [UInt8](data)
+            let slot = min(Int(b[0]), 4)
+            if b[3] > 0 { typingSpeedMs = Int(b[3]) }
+            if b[4] > 0 { keyHoldMs = Int(b[4]) }
+            slotIcons[slot] = Array(b[5..<10])
         } else if characteristic.uuid == payloadCharUUID, let slotIdx = readingSlot {
             let text = String(data: data, encoding: .utf8) ?? ""
             slots[slotIdx] = text
+            if let controlChar {
+                peripheral?.readValue(for: controlChar)
+            }
             readNextSlot()
         }
     }

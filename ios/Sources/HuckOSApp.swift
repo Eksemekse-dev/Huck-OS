@@ -3,175 +3,437 @@ import UniformTypeIdentifiers
 
 @main
 struct HuckOSApp: App {
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
-    }
-}
-
-struct ContentView: View {
     @StateObject private var hub = HuckHubManager()
     @StateObject private var flasher = Flasher()
 
-    var body: some View {
-        TabView {
-            FlipperStudioView(hub: hub)
-                .tabItem {
-                    Label("Flipper", systemImage: "keyboard")
-                }
-
-            FirmwareView(flasher: flasher)
-                .tabItem {
-                    Label("Firmware", systemImage: "cpu")
-                }
+    var body: some Scene {
+        WindowGroup {
+            TabView {
+                FlipperView(hub: hub)
+                    .tabItem {
+                        Label("Aplikacje & Sloty", systemImage: "keyboard")
+                    }
+                MatrixEditorTab(hub: hub)
+                    .tabItem {
+                        Label("Ekran 5x5 LED", systemImage: "circle.grid.3x3.fill")
+                    }
+                SpeedSettingsTab(hub: hub)
+                    .tabItem {
+                        Label("Szybkość pisania", systemImage: "bolt.fill")
+                    }
+                FirmwareView(flasher: flasher)
+                    .tabItem {
+                        Label("Firmware", systemImage: "cpu")
+                    }
+            }
         }
     }
 }
 
-private enum BuilderMode: String, CaseIterable, Identifiable {
-    case url = "URL"
-    case command = "Komenda"
-    case shortcut = "Skrót"
-    case presets = "Szablony"
+// MARK: - Ekran 5x5 Matrix LED Editor
+struct MatrixEditorView: View {
+    @Binding var rows: [UInt8]
+    var onToggle: ((Int, Int) -> Void)? = nil
 
-    var id: String { rawValue }
+    private let size = 5
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(white: 0.12))
+                    .frame(width: 210, height: 210)
+                    .shadow(color: .black.opacity(0.3), radius: 6, x: 0, y: 3)
+
+                VStack(spacing: 8) {
+                    ForEach(0..<size, id: \.self) { r in
+                        HStack(spacing: 8) {
+                            ForEach(0..<size, id: \.self) { c in
+                                let isOn = isPixelOn(row: r, col: c)
+                                Button {
+                                    togglePixel(row: r, col: c)
+                                    onToggle?(r, c)
+                                } label: {
+                                    Circle()
+                                        .fill(isOn ? Color.yellow : Color(white: 0.25))
+                                        .frame(width: 28, height: 28)
+                                        .shadow(color: isOn ? Color.yellow.opacity(0.8) : .clear, radius: 4)
+                                        .overlay(
+                                            Circle().stroke(Color.white.opacity(isOn ? 0.6 : 0.1), lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func isPixelOn(row: Int, col: Int) -> Bool {
+        guard row < rows.count else { return false }
+        return (rows[row] & (1 << (4 - col))) != 0
+    }
+
+    private func togglePixel(row: Int, col: Int) {
+        guard row < rows.count else { return }
+        rows[row] ^= (1 << (4 - col))
+    }
 }
 
-private struct FlipperStudioView: View {
+private struct MatrixEditorTab: View {
+    @ObservedObject var hub: HuckHubManager
+    @State private var activeSlot = 0
+    @State private var currentRows: [UInt8] = [0x1F, 0x15, 0x1F, 0x0E, 0x04]
+    @State private var toastMessage = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Wybór slotu do edycji ikony") {
+                    Picker("Slot", selection: $activeSlot) {
+                        ForEach(0..<5) { idx in
+                            let title = idx == 0 ? "Slot 1 (Klawiatura)" : "Slot \(idx + 1)"
+                            Text(title).tag(idx)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: activeSlot) { newSlot in
+                        loadSlotIcon(newSlot)
+                        if hub.isConnected {
+                            hub.selectSlot(newSlot)
+                        }
+                    }
+                }
+
+                Section {
+                    VStack(alignment: .center, spacing: 14) {
+                        Text("Dotknij diody, aby zapalić lub zgasić piksele na SPIKE Hub")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+
+                        MatrixEditorView(rows: $currentRows) { _, _ in
+                            if hub.isConnected {
+                                hub.setSlotIcon(slot: activeSlot, rows: currentRows)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .padding(.vertical, 8)
+                } header: {
+                    Text("Podgląd ekranu 5x5 SPIKE Hub (Slot \(activeSlot + 1))")
+                }
+
+                Section("Szablony ikon") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(HuckPresets.matrixPresets) { preset in
+                                Button {
+                                    currentRows = preset.rows
+                                    if hub.isConnected {
+                                        hub.setSlotIcon(slot: activeSlot, rows: currentRows)
+                                    }
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: preset.iconName)
+                                            .font(.title3)
+                                        Text(preset.name)
+                                            .font(.caption2)
+                                    }
+                                    .frame(minWidth: 70, minHeight: 54)
+                                    .padding(.horizontal, 4)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Zapis i wyświetlenie") {
+                    Button {
+                        hub.setSlotIcon(slot: activeSlot, rows: currentRows) {
+                            hub.selectSlot(activeSlot)
+                            toastMessage = "Zapisano ikonę dla slotu \(activeSlot + 1)"
+                        }
+                    } label: {
+                        Label("Wyślij i pokaż na hubie", systemImage: "sparkles")
+                    }
+                    .disabled(!hub.isConnected || hub.busy)
+
+                    Button("Wyczyść ikonę tego slotu", role: .destructive) {
+                        currentRows = [0x00, 0x00, 0x00, 0x00, 0x00]
+                        if hub.isConnected {
+                            hub.setSlotIcon(slot: activeSlot, rows: currentRows)
+                        }
+                    }
+                    .disabled(!hub.isConnected || hub.busy)
+
+                    if !toastMessage.isEmpty {
+                        Text(toastMessage)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                Section("Jak to działa?") {
+                    Text("Gdy przełączasz sloty przyciskami Lewo/Prawo na SPIKE Hub lub w aplikacji, ekran 5x5 natychmiast zapala wybraną ikonę. Dzięki temu od razu wiesz, który program jest uzbrojony.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Ekran 5x5 LED")
+            .onAppear {
+                loadSlotIcon(activeSlot)
+            }
+        }
+    }
+
+    private func loadSlotIcon(_ slot: Int) {
+        if let stored = hub.slotIcons[slot], stored.count >= 5 {
+            currentRows = stored
+        } else if slot < HuckPresets.defaultIcons.count {
+            currentRows = HuckPresets.defaultIcons[slot]
+        }
+    }
+}
+
+// MARK: - Przyspieszanie Pisania (Speed Settings Tab)
+private struct SpeedSettingsTab: View {
+    @ObservedObject var hub: HuckHubManager
+    @State private var charDelay: Int = 12
+    @State private var keyHold: Int = 4
+    @State private var toastMessage = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Szybkość wpisywania znaków (USB HID)") {
+                    ForEach(HuckPresets.speedPresets) { preset in
+                        Button {
+                            charDelay = preset.charDelay
+                            keyHold = preset.keyHold
+                            if hub.isConnected {
+                                hub.setTypingSpeed(charDelayMs: charDelay, keyHoldMs: keyHold)
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.name)
+                                        .font(.headline)
+                                        .foregroundStyle(charDelay == preset.charDelay ? .blue : .primary)
+                                    Text(preset.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if charDelay == preset.charDelay {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.blue)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Section("Własna regulacja milisekund") {
+                    Stepper("Odstęp między znakami: \(charDelay) ms", value: $charDelay, in: 1...60)
+                    Stepper("Czas przytrzymania klawisza: \(keyHold) ms", value: $keyHold, in: 1...30)
+
+                    Button {
+                        hub.setTypingSpeed(charDelayMs: charDelay, keyHoldMs: keyHold) {
+                            toastMessage = "Zapisano szybkość: \(charDelay) ms na znak"
+                        }
+                    } label: {
+                        Label("Zastosuj na hubie", systemImage: "bolt.fill")
+                    }
+                    .disabled(!hub.isConnected || hub.busy)
+
+                    if !toastMessage.isEmpty {
+                        Text(toastMessage)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                Section("Wskazówka bezpieczeństwa") {
+                    Text("• Tryb Turbo (2 ms) wpisuje długie linki i komendy w ułamku sekundy.\n• Jeśli podłączasz hub do starszego komputera, maszyny wirtualnej lub wolnego terminala i system gubi litery, wybierz tryb Standardowy (12 ms) lub Bezpieczny (25 ms).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Przyspieszanie pisania")
+            .onAppear {
+                charDelay = hub.typingSpeedMs
+                keyHold = hub.keyHoldMs
+            }
+        }
+    }
+}
+
+// MARK: - Aplikacje & Sloty (Flipper View)
+private struct FlipperView: View {
     @ObservedObject var hub: HuckHubManager
 
     @State private var activeSlot = 0
     @State private var draftScript = ""
-    @State private var builderMode: BuilderMode = .url
+    @State private var editorTab = EditorMode.templates
 
-    // URL builder
-    @State private var urlInput = "https://google.com"
-    @State private var urlMacOS = false
+    @State private var urlText = "https://google.com"
+    @State private var urlTargetMac = false
 
-    // Command builder
-    @State private var cmdInput = "whoami"
-    @State private var cmdTarget: HuckCommandTarget = .winCmd
+    @State private var commandText = "calc"
+    @State private var commandTarget: HuckCommandTarget = .winRun
 
-    // Shortcut builder
     @State private var modCtrl = false
     @State private var modShift = false
     @State private var modAlt = false
     @State private var modGui = true
     @State private var shortcutKey = "r"
 
-    @State private var confirmReset = false
+    @State private var confirmResetAll = false
+    @State private var confirmClearSlot = false
+    @State private var showFileImporter = false
+    @State private var importErrorMessage: String? = nil
+
+    enum EditorMode: String, CaseIterable, Identifiable {
+        case templates = "Szablony"
+        case url = "Adres URL"
+        case command = "Komenda"
+        case shortcut = "Skrót klawiszy"
+        case code = "DuckyScript / C"
+        var id: String { rawValue }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                // Połączenie z hubem
                 Section("Połączenie z SPIKE Hub") {
                     HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(hub.isConnected ? hub.hubName : "Rozłączono")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(hub.hubName)
                                 .font(.headline)
                             Text(hub.statusMessage)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(hub.isConnected ? .green : .secondary)
                         }
                         Spacer()
-                        Button(hub.isConnected ? "Rozłącz" : "Połącz") {
-                            if hub.isConnected {
-                                hub.disconnect()
-                            } else {
-                                hub.connect()
-                            }
+                        if hub.connectionState == .ready {
+                            Button("Rozłącz", role: .destructive) { hub.disconnect() }
+                        } else if hub.connectionState == .scanning || hub.connectionState == .connecting {
+                            ProgressView()
+                        } else {
+                            Button("Połącz") { hub.startScan() }
+                                .buttonStyle(.borderedProminent)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(hub.connectionState == .scanning || hub.connectionState == .connecting)
                     }
 
                     if hub.isConnected {
                         HStack {
                             Label(
-                                hub.usbConnected ? "USB podłączony" : "Brak kabla USB",
+                                hub.usbConnected ? "Kabel USB podłączony" : "Brak kabla USB (podłącz)",
                                 systemImage: hub.usbConnected ? "cable.connector" : "cable.connector.slash"
                             )
+                            .font(.caption)
                             .foregroundStyle(hub.usbConnected ? .green : .orange)
                             Spacer()
-                            Text(hub.modeDescription)
-                                .font(.caption)
+                            Text("Szybkość: \(hub.typingSpeedMs) ms")
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        HStack {
-                            Text("Ostatnie wykonanie")
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(hub.lastResultDescription)
-                        }
-                        .font(.caption)
-                    } else {
-                        Text("Na hubie przytrzymaj środkowy przycisk 2 s lub naciśnij przycisk Bluetooth, aż dioda zacznie migać na zielono.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                 }
 
-                Section("Slot na hubie (1–5)") {
+                // Mechanizm slotów (Aplikacje na hubie)
+                Section("Wybór slotu aplikacji na hubie") {
                     Picker("Slot", selection: $activeSlot) {
-                        ForEach(0..<5, id: \.self) { idx in
-                            Text("Slot \(idx + 1)").tag(idx)
+                        ForEach(0..<5) { idx in
+                            let isProg = isSlotProgrammed(idx)
+                            let label = idx == 0
+                                ? "Slot 1 (Klawiatura)"
+                                : "Slot \(idx + 1) \(isProg ? "●" : "○")"
+                            Text(label).tag(idx)
                         }
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: activeSlot) { newSlot in
-                        draftScript = hub.slots[newSlot]
+                        loadSlot(newSlot)
                         if hub.isConnected {
-                            hub.selectSlotOnHub(newSlot)
-                        }
-                    }
-                    .onChange(of: hub.slots) { newSlots in
-                        if !hub.busy {
-                            draftScript = newSlots[activeSlot]
-                        }
-                    }
-                    .onChange(of: hub.selectedSlot) { hubSlot in
-                        if !hub.busy && hubSlot != activeSlot {
-                            activeSlot = hubSlot
-                            draftScript = hub.slots[hubSlot]
+                            hub.selectSlot(newSlot)
                         }
                     }
 
-                    Text("Na hubie zmienisz slot przyciskami Lewo/Prawo, a uruchomisz klikając środek (czerwona dioda).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        if activeSlot == 0 {
+                            Text("Główny program klawiatury (stały slot)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            let prog = isSlotProgrammed(activeSlot)
+                            Text(prog ? "Slot \(activeSlot + 1): Zapisana aplikacja (\(hub.slots[activeSlot].utf8.count) B)" : "Slot \(activeSlot + 1): Pusty slot (brak programu)")
+                                .font(.caption)
+                                .foregroundStyle(prog ? .primary : .secondary)
+                        }
+                        Spacer()
+                        if activeSlot > 0 && isSlotProgrammed(activeSlot) {
+                            Button("Usuń program", role: .destructive) {
+                                confirmClearSlot = true
+                            }
+                            .font(.caption)
+                            .disabled(!hub.isConnected || hub.busy)
+                        }
+                    }
                 }
 
-                Section("Kreator (Flipper)") {
-                    Picker("Tryb", selection: $builderMode) {
-                        ForEach(BuilderMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                // Generator kodu / Wgrywanie
+                Section("Treść programu / Generator") {
+                    Picker("Tryb", selection: $editorTab) {
+                        ForEach(EditorMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
                         }
                     }
                     .pickerStyle(.segmented)
 
-                    switch builderMode {
+                    switch editorTab {
+                    case .templates:
+                        ForEach(HuckPresets.all) { preset in
+                            Button {
+                                draftScript = preset.script
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.title).foregroundStyle(.primary)
+                                    Text(preset.subtitle).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
                     case .url:
-                        TextField("https://...", text: $urlInput)
+                        TextField("https://...", text: $urlText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        Toggle("Tryb macOS (Cmd+Space zamiast Win+R)", isOn: $urlMacOS)
-                        Button("Ustaw skrypt otwierający adres") {
-                            draftScript = HuckPresets.buildURLScript(url: urlInput, macOS: urlMacOS)
+                        Toggle("Format macOS (Cmd+Space zamiast Win+R)", isOn: $urlTargetMac)
+                        Button("Wstaw skrypt otwierania strony") {
+                            draftScript = HuckPresets.buildURLScript(url: urlText, macOS: urlTargetMac)
                         }
 
                     case .command:
-                        Picker("Gdzie uruchomić", selection: $cmdTarget) {
-                            ForEach(HuckCommandTarget.allCases) { target in
-                                Text(target.rawValue).tag(target)
-                            }
-                        }
-                        TextField("Komenda do wpisania", text: $cmdInput)
+                        TextField("Polecenie (np. cmd, powershell, calc)", text: $commandText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button("Ustaw skrypt z komendą") {
-                            draftScript = HuckPresets.buildCommandScript(command: cmdInput, target: cmdTarget)
+                        Picker("Środowisko docelowe", selection: $commandTarget) {
+                            ForEach(HuckCommandTarget.allCases) { t in
+                                Text(t.rawValue).tag(t)
+                            }
+                        }
+                        Button("Wstaw skrypt polecenia") {
+                            draftScript = HuckPresets.buildCommandScript(command: commandText, target: commandTarget)
                         }
 
                     case .shortcut:
@@ -182,8 +444,8 @@ private struct FlipperStudioView: View {
                             Toggle("Win/Cmd", isOn: $modGui).toggleStyle(.button)
                         }
                         Picker("Klawisz", selection: $shortcutKey) {
-                            ForEach(HuckPresets.specialKeys, id: \.self) { key in
-                                Text(key).tag(key)
+                            ForEach(HuckPresets.specialKeys, id: \.self) { k in
+                                Text(k).tag(k)
                             }
                         }
                         HStack {
@@ -202,27 +464,32 @@ private struct FlipperStudioView: View {
                             }
                         }
 
-                    case .presets:
-                        ForEach(HuckPresets.all) { preset in
-                            Button {
-                                draftScript = preset.script
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(preset.title)
-                                        .foregroundStyle(.primary)
-                                    Text(preset.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                    case .code:
+                        // Przyciski szybkich komend
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                helperButton("STRINGLN ")
+                                helperButton("DELAY 500")
+                                helperButton("GUI r")
+                                helperButton("ENTER")
+                                helperButton("TAB")
+                                helperButton("CTRL SHIFT ESC")
                             }
+                        }
+
+                        Button {
+                            showFileImporter = true
+                        } label: {
+                            Label("Wgraj z pliku / kodu C / ZIP", systemImage: "doc.badge.plus")
                         }
                     }
                 }
 
+                // Edytor kodu dla danego slotu
                 Section {
                     TextEditor(text: $draftScript)
                         .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 130)
+                        .frame(minHeight: 120)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
@@ -237,49 +504,156 @@ private struct FlipperStudioView: View {
                             .foregroundStyle(byteCount > hub.maxScriptBytes ? .red : .secondary)
                     }
                 } header: {
-                    Text("Skrypt w slocie \(activeSlot + 1)")
+                    Text("Kod aplikacji w slocie \(activeSlot + 1)")
                 }
 
-                Section("Wysyłanie na huba") {
+                // Wysyłanie i zarządzanie
+                Section("Wysyłanie na hub") {
                     Button {
-                        hub.saveSlot(activeSlot, script: draftScript)
+                        hub.saveSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
                     } label: {
                         Label("Zapisz w slocie \(activeSlot + 1)", systemImage: "square.and.arrow.down")
                     }
                     .disabled(!hub.isConnected || hub.busy || draftScript.utf8.count > hub.maxScriptBytes)
 
                     Button {
-                        hub.saveAndRunSlot(activeSlot, script: draftScript)
+                        hub.saveAndRunSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
                     } label: {
-                        Label("Zapisz i uruchom teraz przez USB", systemImage: "play.fill")
+                        Label("Zapisz i uruchom po USB teraz", systemImage: "play.fill")
                     }
                     .disabled(!hub.isConnected || hub.busy || draftScript.utf8.count > hub.maxScriptBytes)
 
+                    if activeSlot > 0 {
+                        Button("Wyczyść / Usuń program ze slotu \(activeSlot + 1)", role: .destructive) {
+                            confirmClearSlot = true
+                        }
+                        .disabled(!hub.isConnected || hub.busy)
+                    }
+
                     Button("Przywróć domyślne 5 slotów", role: .destructive) {
-                        confirmReset = true
+                        confirmResetAll = true
                     }
                     .disabled(!hub.isConnected || hub.busy)
                 }
 
-                Section("Trwały zapis w pamięci flash") {
-                    Text("Skrypty działają od razu w pamięci RAM. Aby zapisały się na stałe w flashu przed odłączeniem zasilania, wyłącz huba przytrzymując środkowy przycisk przez 5 sekund.")
+                Section("Trwały zapis w pamięci Flash") {
+                    Text("Skrypty i ikony działają od razu. Aby zapisały się na stałe w pamięci flash huba przed odłączeniem zasilania, przytrzymaj środkowy przycisk na hubie przez ok. 5 sekund (aż dioda zgaśnie).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("HuckOS Flipper")
-            .alert("Przywrócić domyślne sloty?", isPresented: $confirmReset) {
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.plainText, .data, .zip],
+                allowsMultipleSelection: false
+            ) { result in
+                handleFileImport(result)
+            }
+            .alert("Wyczyścić program ze slotu \(activeSlot + 1)?", isPresented: $confirmClearSlot) {
+                Button("Anuluj", role: .cancel) {}
+                Button("Wyczyść", role: .destructive) {
+                    hub.clearSlot(activeSlot) {
+                        draftScript = ""
+                    }
+                }
+            } message: {
+                Text("Usunie to program i wygasi ikonę slotu na hubie.")
+            }
+            .alert("Przywrócić domyślne sloty?", isPresented: $confirmResetAll) {
                 Button("Anuluj", role: .cancel) {}
                 Button("Przywróć", role: .destructive) {
                     hub.resetAllSlots()
                 }
             } message: {
-                Text("Nadpisze to wszystkie 5 slotów na hubie.")
+                Text("Nadpisze to wszystkie 5 slotów domyślnymi aplikacjami.")
             }
+            .onAppear {
+                loadSlot(activeSlot)
+            }
+        }
+    }
+
+    private func helperButton(_ text: String) -> some View {
+        Button(text) {
+            if draftScript.isEmpty {
+                draftScript = text
+            } else if draftScript.hasSuffix("\n") {
+                draftScript += text
+            } else {
+                draftScript += "\n" + text
+            }
+        }
+        .font(.caption)
+        .buttonStyle(.bordered)
+    }
+
+    private func isSlotProgrammed(_ idx: Int) -> Bool {
+        guard idx < hub.slots.count else { return false }
+        return !hub.slots[idx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func loadSlot(_ slot: Int) {
+        if slot < hub.slots.count {
+            draftScript = hub.slots[slot]
+        }
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let fileURL = urls.first else { return }
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+
+        guard let data = try? Data(contentsOf: fileURL) else {
+            importErrorMessage = "Nie można odczytać pliku"
+            return
+        }
+
+        // Sprawdź czy to ZIP lub plik tekstowy / C
+        if let extracted = ScriptFileImporter.extractScript(from: data, fileName: fileURL.lastPathComponent) {
+            draftScript = extracted
+            editorTab = .code
+        } else {
+            importErrorMessage = "Nie udało się wyodrębnić kodu ze wskazanego pliku"
         }
     }
 }
 
+// MARK: - Pomocnik odczytu plików .c / .ducky / .zip
+enum ScriptFileImporter {
+    static func extractScript(from data: Data, fileName: String) -> String? {
+        // Sprawdź nagłówek ZIP (PK\x03\x04)
+        if data.count > 30 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04 {
+            var offset = 0
+            while offset + 30 <= data.count {
+                if data[offset] == 0x50 && data[offset + 1] == 0x4B && data[offset + 2] == 0x03 && data[offset + 3] == 0x04 {
+                    let compMethod = UInt16(data[offset + 8]) | (UInt16(data[offset + 9]) << 8)
+                    let compSize = Int(UInt32(data[offset + 18]) | (UInt32(data[offset + 19]) << 8) | (UInt32(data[offset + 20]) << 16) | (UInt32(data[offset + 21]) << 24))
+                    let nameLen = Int(UInt16(data[offset + 26]) | (UInt16(data[offset + 27]) << 8))
+                    let extraLen = Int(UInt16(data[offset + 28]) | (UInt16(data[offset + 29]) << 8))
+                    let dataStart = offset + 30 + nameLen + extraLen
+
+                    if compMethod == 0 && dataStart + compSize <= data.count && compSize > 0 {
+                        let chunk = data.subdata(in: dataStart..<(dataStart + compSize))
+                        if let str = String(data: chunk, encoding: .utf8) {
+                            return str
+                        }
+                    }
+                    offset = max(offset + 1, dataStart + compSize)
+                } else {
+                    offset += 1
+                }
+            }
+        }
+
+        // Pliki tekstowe, kod .c, .h, .ducky
+        return String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .ascii)
+            ?? String(data: data, encoding: .isoLatin1)
+    }
+}
+
+// MARK: - Widok wgrywania firmware'u (Firmware View)
 private struct FirmwareView: View {
     @ObservedObject var flasher: Flasher
     @State private var firmware: Data?
@@ -293,8 +667,8 @@ private struct FirmwareView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("SPIKE Prime Hub (USB HID)") {
-                    Text("Dla SPIKE Prime wgraj plik huck-os-spikehub-f4-pybricks.zip przez code.pybricks.com (Install Pybricks Firmware → Advanced → Custom firmware).")
+                Section("SPIKE Prime Hub (USB HID Flipper)") {
+                    Text("Dla SPIKE Prime wgraj plik huck-os-spikehub-f4-pybricks.zip (lub huck-os-spikehub-pybricks.zip) przez przeglądarkę na code.pybricks.com (Install Pybricks Firmware → Advanced → Custom firmware).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Link("Otwórz wydanie firmware-spike na GitHubie", destination: spikeReleaseURL)
@@ -306,6 +680,7 @@ private struct FirmwareView: View {
                         Task { await download() }
                     }
                     .disabled(downloading || flasher.busy)
+
                     Button("Wybierz plik .bin") { picking = true }
                         .disabled(flasher.busy)
 

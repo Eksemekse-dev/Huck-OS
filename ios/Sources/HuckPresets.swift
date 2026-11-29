@@ -13,11 +13,85 @@ enum HuckCommandTarget: String, CaseIterable, Identifiable {
     case winPowerShell = "PowerShell"
     case macTerminal = "macOS Terminal"
     case linuxTerminal = "Linux Terminal"
-
     var id: String { rawValue }
 }
 
+struct MatrixIconPreset: Identifiable {
+    let id = UUID()
+    let name: String
+    let iconName: String
+    let rows: [UInt8] // 5 rows, bits 4..0
+}
+
+struct SpeedPreset: Identifiable {
+    let id = UUID()
+    let name: String
+    let subtitle: String
+    let charDelay: Int
+    let keyHold: Int
+}
+
 enum HuckPresets {
+    static let defaultIcons: [[UInt8]] = [
+        // Slot 0: Klawiatura
+        [0x1F, 0x15, 0x1F, 0x0E, 0x04],
+        // Slot 1: Terminal >_
+        [0x10, 0x08, 0x04, 0x08, 0x13],
+        // Slot 2: Narzędzie P (PowerShell)
+        [0x1E, 0x11, 0x1E, 0x10, 0x10],
+        // Slot 3: Web W (Strona www)
+        [0x11, 0x11, 0x15, 0x1B, 0x0A],
+        // Slot 4: Wykrzyknik ! (Menedżer zadań)
+        [0x04, 0x04, 0x04, 0x00, 0x04],
+    ]
+
+    static let matrixPresets: [MatrixIconPreset] = [
+        MatrixIconPreset(name: "Klawiatura", iconName: "keyboard", rows: [0x1F, 0x15, 0x1F, 0x0E, 0x04]),
+        MatrixIconPreset(name: "Terminal", iconName: "chevron.right", rows: [0x10, 0x08, 0x04, 0x08, 0x13]),
+        MatrixIconPreset(name: "PowerShell", iconName: "p.square", rows: [0x1E, 0x11, 0x1E, 0x10, 0x10]),
+        MatrixIconPreset(name: "Strona WWW", iconName: "globe", rows: [0x11, 0x11, 0x15, 0x1B, 0x0A]),
+        MatrixIconPreset(name: "Alert / !", iconName: "exclamationmark", rows: [0x04, 0x04, 0x04, 0x00, 0x04]),
+        MatrixIconPreset(name: "Błyskawica ⚡", iconName: "bolt.fill", rows: [0x06, 0x0C, 0x1F, 0x03, 0x06]),
+        MatrixIconPreset(name: "Czaszka 💀", iconName: "figure.walk", rows: [0x0E, 0x1F, 0x15, 0x0E, 0x0A]),
+        MatrixIconPreset(name: "Kłódka 🔒", iconName: "lock.fill", rows: [0x0E, 0x0A, 0x1F, 0x1B, 0x1F]),
+        MatrixIconPreset(name: "Serce ❤️", iconName: "heart.fill", rows: [0x0A, 0x1F, 0x1F, 0x0E, 0x04]),
+        MatrixIconPreset(name: "Gwiazda ⭐", iconName: "star.fill", rows: [0x04, 0x15, 0x0E, 0x15, 0x04]),
+        MatrixIconPreset(name: "Odtwórz ▶️", iconName: "play.fill", rows: [0x10, 0x18, 0x1C, 0x18, 0x10]),
+        MatrixIconPreset(name: "Cyfra 1", iconName: "1.circle", rows: [0x04, 0x0C, 0x04, 0x04, 0x0E]),
+        MatrixIconPreset(name: "Cyfra 2", iconName: "2.circle", rows: [0x1E, 0x02, 0x1E, 0x10, 0x1F]),
+        MatrixIconPreset(name: "Cyfra 3", iconName: "3.circle", rows: [0x1E, 0x02, 0x0E, 0x02, 0x1E]),
+        MatrixIconPreset(name: "Cyfra 4", iconName: "4.circle", rows: [0x12, 0x12, 0x1F, 0x02, 0x02]),
+        MatrixIconPreset(name: "Cyfra 5", iconName: "5.circle", rows: [0x1F, 0x10, 0x1E, 0x01, 0x1E]),
+        MatrixIconPreset(name: "Wyczyść", iconName: "trash", rows: [0x00, 0x00, 0x00, 0x00, 0x00]),
+    ]
+
+    static let speedPresets: [SpeedPreset] = [
+        SpeedPreset(
+            name: "Turbo ⚡",
+            subtitle: "2 ms (ekstremalna szybkość, setki znaków/s)",
+            charDelay: 2,
+            keyHold: 2
+        ),
+        SpeedPreset(
+            name: "Szybkie 🚀",
+            subtitle: "6 ms (bardzo szybkie i stabilne)",
+            charDelay: 6,
+            keyHold: 3
+        ),
+        SpeedPreset(
+            name: "Standardowe ⏱️",
+            subtitle: "12 ms (domyślne, uniwersalna zgodność)",
+            charDelay: 12,
+            keyHold: 4
+        ),
+        SpeedPreset(
+            name: "Bezpieczne 🛡️",
+            subtitle: "25 ms (dla starszych i wolniejszych komputerów)",
+            charDelay: 25,
+            keyHold: 8
+        ),
+    ]
+
     static let all: [HuckPreset] = [
         HuckPreset(
             title: "Otwórz stronę (Windows)",

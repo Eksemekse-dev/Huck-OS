@@ -37,7 +37,7 @@ index fc30a4f..e17a1da 100644
 +CHARACTERISTIC,  8E3F0003-5A1C-4B7E-9D2A-48756B4F5300, READ | WRITE | DYNAMIC,
 +CHARACTERISTIC,  8E3F0004-5A1C-4B7E-9D2A-48756B4F5300, READ | WRITE | DYNAMIC,
 diff --git a/lib/pbio/drv/bluetooth/pybricks_service_server.c b/lib/pbio/drv/bluetooth/pybricks_service_server.c
-index 33703bc..d5d8190 100644
+index 33703bc..1464b93 100644
 --- a/lib/pbio/drv/bluetooth/pybricks_service_server.c
 +++ b/lib/pbio/drv/bluetooth/pybricks_service_server.c
 @@ -51,7 +51,9 @@
@@ -85,7 +85,7 @@ index 33703bc..d5d8190 100644
  
  // TODO: need a way to reset pybricks_command_event_client_configuration_value on disconnect
  
-@@ -113,6 +136,105 @@ static int pybricks_service_write_callback(hci_con_handle_t con_handle, uint16_t
+@@ -113,6 +136,137 @@ static int pybricks_service_write_callback(hci_con_handle_t con_handle, uint16_t
      return 0;
  }
  
@@ -93,7 +93,7 @@ index 33703bc..d5d8190 100644
 +static uint16_t huck_service_read_callback(hci_con_handle_t con_handle, uint16_t attribute_handle, uint16_t offset, uint8_t *buffer, uint16_t buffer_size) {
 +    UNUSED(con_handle);
 +    if (attribute_handle == huck_status_value_handle) {
-+        uint8_t status[8] = {
++        uint8_t status[10] = {
 +            (uint8_t)pbsys_status_get_selected_slot(),
 +            huck_mode,
 +            huck_usb_is_vbus_active() ? 1 : 0,
@@ -102,6 +102,8 @@ index 33703bc..d5d8190 100644
 +            HUCK_NUM_SLOTS,
 +            (uint8_t)(HUCK_SLOT_MAX & 0xFF),
 +            (uint8_t)((HUCK_SLOT_MAX >> 8) & 0xFF),
++            huck_store_get_char_delay(),
++            huck_store_get_key_hold(),
 +        };
 +        if (offset >= sizeof(status)) {
 +            return 0;
@@ -115,10 +117,18 @@ index 33703bc..d5d8190 100644
 +        return copy_len;
 +    }
 +    if (attribute_handle == huck_control_value_handle) {
-+        uint8_t ctrl[3] = {
++        const uint8_t *icon = huck_store_get_icon(huck_io_slot);
++        uint8_t ctrl[10] = {
 +            huck_io_slot,
 +            (uint8_t)pbsys_status_get_selected_slot(),
 +            huck_mode,
++            huck_store_get_char_delay(),
++            huck_store_get_key_hold(),
++            icon ? icon[0] : 0,
++            icon ? icon[1] : 0,
++            icon ? icon[2] : 0,
++            icon ? icon[3] : 0,
++            icon ? icon[4] : 0,
 +        };
 +        if (offset >= sizeof(ctrl)) {
 +            return 0;
@@ -163,13 +173,35 @@ index 33703bc..d5d8190 100644
 +            if (buffer[1] < HUCK_NUM_SLOTS) {
 +                huck_io_slot = buffer[1];
 +                pbsys_status_set_selected_slot(buffer[1]);
++                huck_display_slot_icon(buffer[1], 100);
 +            }
 +        } else if (buffer_size >= 2 && buffer[0] == 0x02) {
 +            huck_trigger_slot(buffer[1], true);
 +        } else if (buffer_size >= 1 && buffer[0] == 0x03) {
 +            huck_store_reset();
++            huck_display_slot_icon(pbsys_status_get_selected_slot(), 100);
 +        } else if (buffer_size >= 1 && buffer[0] == 0x04) {
 +            huck_stop();
++        } else if (buffer_size >= 2 && buffer[0] == 0x05) {
++            // 0x05, slot: Clear/delete slot
++            if (buffer[1] < HUCK_NUM_SLOTS) {
++                huck_store_clear_slot(buffer[1]);
++                if (buffer[1] == pbsys_status_get_selected_slot()) {
++                    huck_display_slot_icon(buffer[1], 100);
++                }
++            }
++        } else if (buffer_size >= 7 && buffer[0] == 0x06) {
++            // 0x06, slot, r0, r1, r2, r3, r4: Set 5x5 icon
++            uint8_t slot = buffer[1];
++            if (slot < HUCK_NUM_SLOTS) {
++                huck_store_set_icon(slot, &buffer[2]);
++                if (slot == pbsys_status_get_selected_slot()) {
++                    huck_display_slot_icon(slot, 100);
++                }
++            }
++        } else if (buffer_size >= 3 && buffer[0] == 0x07) {
++            // 0x07, char_delay_ms, key_hold_ms: Set typing speed
++            huck_store_set_speed(buffer[1], buffer[2]);
 +        }
 +        return 0;
 +    }
@@ -191,7 +223,7 @@ index 33703bc..d5d8190 100644
  void pybricks_service_server_init(
      pybricks_characteristic_write_callback_t write_callback,
      pybricks_characteristic_configuration_callback_t configuration_callback) {
-@@ -144,6 +266,20 @@ void pybricks_service_server_init(
+@@ -144,6 +298,20 @@ void pybricks_service_server_init(
      pybricks_service.read_callback = &pybricks_service_read_callback;
      pybricks_service.write_callback = &pybricks_service_write_callback;
      att_server_register_service_handler(&pybricks_service);
@@ -821,10 +853,11 @@ index 2769e6b..e3649e3 100644
  }
 diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
 new file mode 100644
-index 0000000..eb601e9
+index 0000000..5b91ecd
 --- /dev/null
 +++ b/lib/pbio/include/huck.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: MIT
 +// Huck-OS: USB HID keyboard & Flipper-style DuckyScript engine for SPIKE Hub.
 +#ifndef HUCK_H
 +#define HUCK_H
@@ -837,6 +870,8 @@ index 0000000..eb601e9
 +#define HUCK_NUM_SLOTS      5
 +#define HUCK_SLOT_MAX       384
 +#define HUCK_MAGIC          0x4B435548u // "HUCK"
++#define HUCK_DEFAULT_CHAR_DELAY 12
++#define HUCK_DEFAULT_HOLD_MS    4
 +
 +typedef enum {
 +    HUCK_MODE_IDLE = 0,     // Waiting (white light), Pybricks USB, Bluetooth quiet.
@@ -854,8 +889,11 @@ index 0000000..eb601e9
 +typedef struct {
 +    uint32_t magic;
 +    uint8_t active_slot;
-+    uint8_t reserved[3];
++    uint8_t char_delay_ms;    // Inter-keystroke delay in ms (1..100)
++    uint8_t key_hold_ms;      // Key press duration in ms (1..50)
++    uint8_t flags;
 +    uint16_t lengths[HUCK_NUM_SLOTS];
++    uint8_t icons[HUCK_NUM_SLOTS][5]; // 5 rows x 5 bits per slot
 +    char scripts[HUCK_NUM_SLOTS][HUCK_SLOT_MAX];
 +} huck_store_t;
 +
@@ -895,6 +933,14 @@ index 0000000..eb601e9
 +void huck_store_reset(void);
 +const char *huck_store_get_script(uint8_t slot, uint16_t *out_len);
 +void huck_store_write_chunk(uint8_t slot, uint16_t offset, uint16_t total_len, const uint8_t *data, uint16_t chunk_len);
++void huck_store_clear_slot(uint8_t slot);
++void huck_store_set_icon(uint8_t slot, const uint8_t rows[5]);
++const uint8_t *huck_store_get_icon(uint8_t slot);
++void huck_store_set_speed(uint8_t char_delay_ms, uint8_t key_hold_ms);
++uint8_t huck_store_get_char_delay(void);
++uint8_t huck_store_get_key_hold(void);
++void huck_display_slot_icon(uint8_t slot, uint8_t brightness);
++
 +void huck_trigger_slot(uint8_t slot, bool return_to_app);
 +void huck_stop(void);
 +bool huck_usb_is_vbus_active(void);
@@ -930,7 +976,7 @@ index 2d2150f..03bfcb4 100644
  #define PBSYS_CONFIG_STATUS_LIGHT_BATTERY           (1)
  #define PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH         (1)
 diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
-index 57eac8d..47aa8e0 100644
+index 57eac8d..efd2030 100644
 --- a/lib/pbio/sys/hmi_pup.c
 +++ b/lib/pbio/sys/hmi_pup.c
 @@ -12,6 +12,7 @@
@@ -941,7 +987,22 @@ index 57eac8d..47aa8e0 100644
  #include <pbdrv/bluetooth.h>
  #include <pbio/bluetooth.h>
  #include <pbdrv/led.h>
-@@ -219,7 +220,14 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+@@ -48,13 +49,7 @@ pbio_light_matrix_t *pbsys_hub_light_matrix;
+  * @param brightness   Brightness (0--100%).
+  */
+ static void light_matrix_show_idle_ui(uint8_t brightness) {
+-    for (uint8_t r = 0; r < PBSYS_CONFIG_HMI_NUM_SLOTS; r++) {
+-        for (uint8_t c = 0; c < PBSYS_CONFIG_HMI_NUM_SLOTS; c++) {
+-            bool is_on = r < 3 && c > 0 && c < 4;
+-            is_on |= (r == 4 && c == pbsys_status_get_selected_slot());
+-            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, is_on ? brightness : 0, true);
+-        }
+-    }
++    huck_display_slot_icon(pbsys_status_get_selected_slot(), brightness);
+ }
+ 
+ /**
+@@ -219,7 +214,14 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
@@ -957,7 +1018,7 @@ index 57eac8d..47aa8e0 100644
      #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
      return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
      #else
-@@ -248,9 +256,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -248,9 +250,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
      // Used as a local variable in a few places, but the value needs to persist
      // during the async start advertising call.
      static bool should_advertise;
@@ -974,7 +1035,7 @@ index 57eac8d..47aa8e0 100644
      pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
  
      // Always start by setting initial connection state indications.
-@@ -298,15 +313,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -298,15 +307,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
              }
  
              // Wait condition: button pressed, program start requested, or connection change.
@@ -1002,7 +1063,7 @@ index 57eac8d..47aa8e0 100644
              PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
              continue;
          }
-@@ -318,34 +341,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -318,34 +335,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
  
          #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
@@ -1042,7 +1103,7 @@ index 57eac8d..47aa8e0 100644
              continue;
          }
          #endif // PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
-@@ -363,16 +365,25 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -363,16 +359,25 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
          #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
  
@@ -1075,7 +1136,7 @@ index 57eac8d..47aa8e0 100644
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
-@@ -388,6 +399,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -388,6 +393,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          pbdrv_button_get_pressed();
      }));
  
@@ -1087,18 +1148,21 @@ index 57eac8d..47aa8e0 100644
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
 diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
 new file mode 100644
-index 0000000..3d95936
+index 0000000..b635c01
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,549 @@
 +// SPDX-License-Identifier: MIT
-+// Huck-OS: Persistent 5-slot DuckyScript storage and parser for SPIKE Hub.
++// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine, and parser for SPIKE Hub.
 +
 +#include <pbsys/config.h>
++#include <pbsys/light.h>
 +#include <pbsys/status.h>
 +#include <pbsys/storage.h>
++#include <pbio/light_matrix.h>
 +#include <pbio/os.h>
 +#include <pbio/util.h>
++#include <pbdrv/usb.h>
 +#include <huck.h>
 +#include <stdbool.h>
 +#include <stddef.h>
@@ -1106,6 +1170,26 @@ index 0000000..3d95936
 +#include <string.h>
 +
 +#if PBSYS_CONFIG_STORAGE
++
++volatile uint8_t huck_mode = HUCK_MODE_IDLE;
++volatile bool huck_done = false;
++volatile bool huck_return_to_app = false;
++volatile uint8_t huck_io_slot = 0;
++volatile uint8_t huck_last_result = HUCK_RES_NONE;
++volatile uint8_t huck_last_slot = 0;
++
++static const uint8_t default_icons[HUCK_NUM_SLOTS][5] = {
++    // Slot 0: Keyboard
++    { 0x1F, 0x15, 0x1F, 0x0E, 0x04 },
++    // Slot 1: Terminal >_
++    { 0x10, 0x08, 0x04, 0x08, 0x13 },
++    // Slot 2: Tool P
++    { 0x1E, 0x11, 0x1E, 0x10, 0x10 },
++    // Slot 3: Web W
++    { 0x11, 0x11, 0x15, 0x1B, 0x0A },
++    // Slot 4: Alert !
++    { 0x04, 0x04, 0x04, 0x00, 0x04 },
++};
 +
 +static huck_store_t *get_store(void) {
 +    uint8_t *raw = NULL;
@@ -1133,6 +1217,9 @@ index 0000000..3d95936
 +    memset(s, 0, sizeof(*s));
 +    s->magic = HUCK_MAGIC;
 +    s->active_slot = 0;
++    s->char_delay_ms = HUCK_DEFAULT_CHAR_DELAY;
++    s->key_hold_ms = HUCK_DEFAULT_HOLD_MS;
++    memcpy(s->icons, default_icons, sizeof(default_icons));
 +    set_default_slot(s, 0, "GUI r\nDELAY 800\nSTRINGLN https://google.com");
 +    set_default_slot(s, 1, "GUI r\nDELAY 800\nSTRINGLN cmd");
 +    set_default_slot(s, 2, "GUI r\nDELAY 800\nSTRINGLN powershell");
@@ -1149,6 +1236,12 @@ index 0000000..3d95936
 +    if (s->magic != HUCK_MAGIC) {
 +        huck_store_reset();
 +    } else {
++        if (s->char_delay_ms == 0) {
++            s->char_delay_ms = HUCK_DEFAULT_CHAR_DELAY;
++        }
++        if (s->key_hold_ms == 0) {
++            s->key_hold_ms = HUCK_DEFAULT_HOLD_MS;
++        }
 +        for (uint8_t i = 0; i < HUCK_NUM_SLOTS; i++) {
 +            if (s->lengths[i] >= HUCK_SLOT_MAX) {
 +                s->lengths[i] = HUCK_SLOT_MAX - 1;
@@ -1188,32 +1281,143 @@ index 0000000..3d95936
 +    }
 +    if (offset < total_len && chunk_len > 0) {
 +        uint16_t avail = total_len - offset;
-+        uint16_t copy_len = chunk_len < avail ? chunk_len : avail;
-+        memcpy(s->scripts[slot] + offset, data, copy_len);
++        uint16_t n = chunk_len < avail ? chunk_len : avail;
++        memcpy(s->scripts[slot] + offset, data, n);
 +    }
-+    s->scripts[slot][s->lengths[slot]] = '\0';
++    if (offset + chunk_len >= total_len) {
++        s->scripts[slot][total_len] = '\0';
++        pbsys_storage_request_write();
++    }
++}
++
++void huck_store_clear_slot(uint8_t slot) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || slot >= HUCK_NUM_SLOTS) {
++        return;
++    }
++    s->lengths[slot] = 0;
++    memset(s->scripts[slot], 0, HUCK_SLOT_MAX);
++    memset(s->icons[slot], 0, 5);
 +    pbsys_storage_request_write();
 +}
 +
-+void huck_trigger_slot(uint8_t slot, bool return_to_app) {
-+    if (slot < HUCK_NUM_SLOTS) {
-+        pbsys_status_set_selected_slot(slot);
-+        huck_io_slot = slot;
++void huck_store_set_icon(uint8_t slot, const uint8_t rows[5]) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || slot >= HUCK_NUM_SLOTS || !rows) {
++        return;
 +    }
++    for (uint8_t i = 0; i < 5; i++) {
++        s->icons[slot][i] = rows[i] & 0x1F;
++    }
++    pbsys_storage_request_write();
++}
++
++const uint8_t *huck_store_get_icon(uint8_t slot) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || slot >= HUCK_NUM_SLOTS) {
++        return NULL;
++    }
++    return s->icons[slot];
++}
++
++void huck_store_set_speed(uint8_t char_delay_ms, uint8_t key_hold_ms) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s) {
++        return;
++    }
++    if (char_delay_ms < 1) char_delay_ms = 1;
++    if (char_delay_ms > 100) char_delay_ms = 100;
++    if (key_hold_ms < 1) key_hold_ms = 1;
++    if (key_hold_ms > 50) key_hold_ms = 50;
++    s->char_delay_ms = char_delay_ms;
++    s->key_hold_ms = key_hold_ms;
++    pbsys_storage_request_write();
++}
++
++uint8_t huck_store_get_char_delay(void) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || s->char_delay_ms == 0) {
++        return HUCK_DEFAULT_CHAR_DELAY;
++    }
++    return s->char_delay_ms;
++}
++
++uint8_t huck_store_get_key_hold(void) {
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s || s->key_hold_ms == 0) {
++        return HUCK_DEFAULT_HOLD_MS;
++    }
++    return s->key_hold_ms;
++}
++
++void huck_display_slot_icon(uint8_t slot, uint8_t brightness) {
++#if PBIO_CONFIG_LIGHT_MATRIX
++    if (!pbsys_hub_light_matrix) {
++        return;
++    }
++    const uint8_t *icon = huck_store_get_icon(slot);
++    bool has_pixels = false;
++    if (icon) {
++        for (uint8_t r = 0; r < 5; r++) {
++            if (icon[r] & 0x1F) {
++                has_pixels = true;
++                break;
++            }
++        }
++    }
++    if (!has_pixels) {
++        // Fallback: single indicator dot for current slot on bottom row
++        for (uint8_t r = 0; r < 5; r++) {
++            for (uint8_t c = 0; c < 5; c++) {
++                bool is_on = (r == 4 && c == slot);
++                pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, is_on ? brightness : 0, true);
++            }
++        }
++        return;
++    }
++    for (uint8_t r = 0; r < 5; r++) {
++        uint8_t row_bits = icon[r];
++        for (uint8_t c = 0; c < 5; c++) {
++            bool is_on = (row_bits & (1u << (4 - c))) != 0;
++            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, is_on ? brightness : 0, true);
++        }
++    }
++#else
++    PBIO_UNUSED(slot);
++    PBIO_UNUSED(brightness);
++#endif
++}
++
++void huck_trigger_slot(uint8_t slot, bool return_to_app) {
++    if (slot >= HUCK_NUM_SLOTS) {
++        slot = 0;
++    }
++    pbsys_status_set_selected_slot(slot);
++    huck_io_slot = slot;
++    huck_display_slot_icon(slot, 100);
 +    huck_return_to_app = return_to_app;
-+    huck_done = false;
 +    huck_mode = HUCK_MODE_KEYBOARD;
 +    pbio_os_request_poll();
 +}
 +
 +void huck_stop(void) {
-+    huck_return_to_app = false;
-+    huck_done = false;
 +    huck_mode = HUCK_MODE_IDLE;
++    huck_last_result = HUCK_RES_ABORTED;
 +    pbio_os_request_poll();
 +}
 +
-+// US QWERTY ASCII -> HID usage code (bit 7 = Shift).
++bool huck_usb_is_vbus_active(void) {
++    pbdrv_usb_bcd_t bcd = pbdrv_usb_get_bcd();
++    return bcd != PBDRV_USB_BCD_NONE;
++}
++
++// DuckyScript parser and keyboard map.
 +static uint8_t ascii_to_hid(char c) {
 +    if (c >= 'a' && c <= 'z') {
 +        return (uint8_t)(0x04 + (c - 'a'));
@@ -1224,27 +1428,28 @@ index 0000000..3d95936
 +    if (c >= '1' && c <= '9') {
 +        return (uint8_t)(0x1E + (c - '1'));
 +    }
-+    if (c == ' ') {
-+        return 0x2C;
-+    }
-+    if (c == '\t') {
-+        return 0x2B;
-+    }
-+    static const char plain[] = "0-=[]\\;'`,./";
-+    static const uint8_t plain_codes[] = {
-+        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-+    };
-+    static const char shifted[] = ")_+{}|:\"~<>?!@#$%^&*(";
++    if (c == '0') return 0x27;
++    if (c == ' ') return 0x2C;
++    if (c == '\n' || c == '\r') return 0x28;
++    if (c == '\t') return 0x2B;
++    if (c == '-') return 0x2D;
++    if (c == '=') return 0x2E;
++    if (c == '[') return 0x2F;
++    if (c == ']') return 0x30;
++    if (c == '\\') return 0x31;
++    if (c == ';') return 0x33;
++    if (c == '\'') return 0x34;
++    if (c == '`') return 0x35;
++    if (c == ',') return 0x36;
++    if (c == '.') return 0x37;
++    if (c == '/') return 0x38;
++
++    static const char shifted[] = "!@#$%^&*()_+{}|:\"<>?";
 +    static const uint8_t shifted_codes[] = {
-+        0x27, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-+        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
++        0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
++        0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38
 +    };
-+    for (size_t i = 0; plain[i]; i++) {
-+        if (plain[i] == c) {
-+            return plain_codes[i];
-+        }
-+    }
-+    for (size_t i = 0; shifted[i]; i++) {
++    for (size_t i = 0; i < sizeof(shifted) - 1; i++) {
 +        if (shifted[i] == c) {
 +            return (uint8_t)(0x80 | shifted_codes[i]);
 +        }
@@ -1357,11 +1562,11 @@ index 0000000..3d95936
 +    memset(ctx, 0, sizeof(*ctx));
 +    ctx->script = script;
 +    ctx->len = len;
-+    ctx->default_delay_ms = 35;
++    ctx->default_delay_ms = (uint16_t)huck_store_get_char_delay();
 +}
 +
 +huck_action_t huck_exec_next(huck_exec_t *ctx) {
-+    huck_action_t act = { .type = HUCK_ACT_DONE };
++    huck_action_t act = { .type = HUCK_ACT_DONE, .mod = 0, .keycode = 0, .hold_ms = 0, .after_ms = 0 };
 +
 +    if (ctx->in_string) {
 +        if (ctx->str_pos < ctx->str_end) {
@@ -1369,8 +1574,8 @@ index 0000000..3d95936
 +            act.type = HUCK_ACT_KEY;
 +            act.mod = (code & 0x80) ? 0x02 : 0x00;
 +            act.keycode = code & 0x7F;
-+            act.hold_ms = 15;
-+            act.after_ms = 20;
++            act.hold_ms = (uint16_t)huck_store_get_key_hold();
++            act.after_ms = (uint16_t)huck_store_get_char_delay();
 +            return act;
 +        }
 +        ctx->in_string = false;
@@ -1379,7 +1584,7 @@ index 0000000..3d95936
 +            act.type = HUCK_ACT_KEY;
 +            act.mod = 0;
 +            act.keycode = 0x28; // Enter
-+            act.hold_ms = 20;
++            act.hold_ms = (uint16_t)(huck_store_get_key_hold() * 2);
 +            act.after_ms = ctx->default_delay_ms;
 +            return act;
 +        }
@@ -1404,6 +1609,7 @@ index 0000000..3d95936
 +        while (line_end > line_start && (ctx->script[line_end - 1] == ' ' || ctx->script[line_end - 1] == '\t')) {
 +            line_end--;
 +        }
++
 +        if (line_start >= line_end || ctx->script[line_start] == '#') {
 +            continue;
 +        }
@@ -1422,7 +1628,7 @@ index 0000000..3d95936
 +
 +        // Rest of line after first space.
 +        size_t rest_start = t1_end;
-+        if (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
++        while (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
 +            rest_start++;
 +        }
 +
@@ -1435,18 +1641,12 @@ index 0000000..3d95936
 +        }
 +
 +        if (token_eq(t1, t1_len, "DELAY")) {
-+            while (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
-+                rest_start++;
-+            }
 +            act.type = HUCK_ACT_DELAY;
 +            act.after_ms = parse_uint(ctx->script + rest_start, line_end - rest_start);
 +            return act;
 +        }
 +
 +        if (token_eq(t1, t1_len, "DEFAULT_DELAY") || token_eq(t1, t1_len, "DEFAULTDELAY")) {
-+            while (rest_start < line_end && (ctx->script[rest_start] == ' ' || ctx->script[rest_start] == '\t')) {
-+                rest_start++;
-+            }
 +            ctx->default_delay_ms = parse_uint(ctx->script + rest_start, line_end - rest_start);
 +            continue;
 +        }
@@ -1455,6 +1655,7 @@ index 0000000..3d95936
 +        uint8_t mod = 0;
 +        uint8_t key = 0;
 +        size_t p = line_start;
++
 +        while (p < line_end) {
 +            while (p < line_end && (ctx->script[p] == ' ' || ctx->script[p] == '\t' || ctx->script[p] == '-' || ctx->script[p] == '+')) {
 +                p++;
@@ -1467,6 +1668,7 @@ index 0000000..3d95936
 +                   ctx->script[tok_end] != '-' && ctx->script[tok_end] != '+') {
 +                tok_end++;
 +            }
++
 +            uint8_t m = parse_modifier(ctx->script + p, tok_end - p);
 +            if (m != 0) {
 +                mod |= m;
@@ -1485,7 +1687,10 @@ index 0000000..3d95936
 +            act.type = HUCK_ACT_KEY;
 +            act.mod = mod;
 +            act.keycode = key;
-+            act.hold_ms = 25;
++            act.hold_ms = (uint16_t)(huck_store_get_key_hold() * 3);
++            if (act.hold_ms < 10) {
++                act.hold_ms = 10;
++            }
 +            act.after_ms = ctx->default_delay_ms;
 +            return act;
 +        }
@@ -1548,7 +1753,7 @@ index bb4f104..25bfd72 100644
          }
      } else {
 diff --git a/lib/pbio/sys/storage_data.h b/lib/pbio/sys/storage_data.h
-index 55c3aa5..6c83f09 100644
+index 55c3aa5..2bd4903 100644
 --- a/lib/pbio/sys/storage_data.h
 +++ b/lib/pbio/sys/storage_data.h
 @@ -21,7 +21,7 @@
@@ -1556,7 +1761,7 @@ index 55c3aa5..6c83f09 100644
   * the data is erased.
   */
 -#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0001)
-+#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0002)
++#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0003)
  
  /**
   * Information about one code slot.
