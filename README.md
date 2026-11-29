@@ -15,11 +15,13 @@ Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja
 | przytrzymanie 2 s | tryb aplikacji (na razie łączy się z nim tylko Pybricks Code) | miga na zielono |
 | przytrzymanie 5 s | wyłącza hub | miga na niebiesko |
 
-## Instalacja
+## Instalacja aplikacją iOS
 
-1. GitHub → **Actions** → ostatni udany build → pobierz `huck-os-cityhub-firmware` i rozpakuj raz (w środku jest `firmware.zip`; jego nie rozpakowuj).
-2. Otwórz [code.pybricks.com](https://code.pybricks.com) w Chrome/Edge, wybierz instalację firmware i opcję własnego pliku, wskaż `firmware.zip`.
-3. Postępuj według instrukcji na ekranie (włączanie huba z przytrzymanym przyciskiem).
+1. Pobierz `HuckOS-unsigned.ipa` z [wydania `app`](https://github.com/Eksemekse-dev/Huck-OS/releases/tag/app), podpisz i zainstaluj tak jak inne swoje aplikacje.
+2. W aplikacji naciśnij **Pobierz z GitHuba**.
+3. Wyłącz huba, przytrzymaj zielony przycisk, aż zacznie migać na fioletowo, i trzymając go naciśnij **Wgraj na huba**. Puść po połączeniu.
+
+Alternatywnie na code.pybricks.com wgraj `huck-os-pybricks.zip` z [wydania `firmware`](https://github.com/Eksemekse-dev/Huck-OS/releases/tag/firmware).
 
 Powrót do oryginału: przywrócenie firmware w Pybricks Code albo aktualizacja w aplikacji LEGO Powered Up.
 
@@ -33,4 +35,4 @@ Po wgraniu nowej wersji firmware usuń `keyboard` z urządzeń Windows i sparuj 
 
 ## Jeszcze nie ma
 
-- aplikacji iOS (ustawianie adresu i komputera, wgrywanie firmware z GitHuba).
+- ustawiania adresu i wyboru komputera z aplikacji iOS (na razie tylko wgrywa firmware).

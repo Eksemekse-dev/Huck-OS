@@ -1,0 +1,39 @@
+name: Build iOS app
+
+on:
+  push:
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build unsigned IPA
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project HuckOS.xcodeproj -scheme HuckOS -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/HuckOS.app Payload/
+          zip -qr HuckOS-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HuckOS-ipa
+          path: ios/HuckOS-unsigned.ipa
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view app >/dev/null 2>&1 || gh release create app --prerelease --target "$GITHUB_SHA" --title "Aplikacja iOS" --notes "Niepodpisana aplikacja HuckOS."
+          gh release upload app ios/HuckOS-unsigned.ipa --clobber
