@@ -123,7 +123,7 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         slots[slot] = script
 
         let bytes = Array(script.utf8)
-        let total = UInt16(bytes.count)
+        let total = UInt16(min(bytes.count, 8191))
         let chunkLimit = 180
 
         if bytes.isEmpty {
@@ -210,12 +210,11 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     func triggerSlot(_ slot: Int) {
         guard isConnected, let controlChar, slot >= 0, slot < 5 else { return }
         busy = true
-        statusMessage = "Wysyłam skrypt przez USB (Slot \(slot + 1))…"
+        statusMessage = "Uruchamiam Slot \(slot + 1) przez USB…"
+        // Wyślij komendę 0x02 (uruchomienie slotu jako HID)
         enqueueWrite(controlChar, Data([0x02, UInt8(slot)])) { [weak self] in
             self?.busy = false
-            self?.statusMessage = self?.usbConnected == true
-                ? "Uruchomiono Slot \(slot + 1) po USB"
-                : "Uzbrojono Slot \(slot + 1) — podłącz kabel USB"
+            self?.statusMessage = "Uruchomiono Slot \(slot + 1) — podłącz kabel USB"
             self?.refreshStatus()
         }
     }
