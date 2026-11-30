@@ -40,7 +40,7 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     @Published var lastResult: UInt8 = 0
     @Published var lastSlot = 0
     @Published var busy = false
-    @Published var maxScriptBytes = 8191
+    @Published var maxScriptBytes = 4095
     @Published var typingSpeedMs: Int = 12
     @Published var keyHoldMs: Int = 4
 
@@ -62,6 +62,23 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
 
     var isConnected: Bool {
         connectionState == .ready
+    }
+
+    static func isCApp(_ text: String) -> Bool {
+        let markers = [
+            "#HUCK_APP", "#include", "pbdrv_led_", "pbio_light_matrix_",
+            "PBIO_OS_ASYNC_BEGIN", "PBIO_OS_AWAIT_MS", "pbio_os_delay_ms",
+            "pbdrv_beep_start", "hub_led(", "set_pixel(",
+            "int main(", "void main(", "void app(",
+            "for (", "for(", "while (", "while("
+        ]
+        return markers.contains { text.contains($0) }
+    }
+
+    func isSlotCApp(_ slot: Int, draft: String? = nil) -> Bool {
+        guard slot > 0, slot < slots.count else { return false }
+        let src = draft ?? slots[slot]
+        return Self.isCApp(src)
     }
 
     override init() {
@@ -123,16 +140,17 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         slots[slot] = script
 
         let bytes = Array(script.utf8)
-        let total = UInt16(min(bytes.count, 8191))
+        let capped = min(bytes.count, maxScriptBytes)
+        let total = UInt16(capped)
         let chunkLimit = 180
 
-        if bytes.isEmpty {
+        if capped == 0 {
             let pkt = Data([UInt8(slot), 0, 0, 0, 0])
             enqueueWrite(payloadChar, pkt)
         } else {
             var offset = 0
-            while offset < bytes.count {
-                let end = min(offset + chunkLimit, bytes.count)
+            while offset < capped {
+                let end = min(offset + chunkLimit, capped)
                 let off16 = UInt16(offset)
                 var pkt = Data([
                     UInt8(slot),
@@ -156,7 +174,7 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
 
         enqueueWrite(controlChar, Data([0x01, UInt8(slot)])) { [weak self] in
             self?.busy = false
-            self?.statusMessage = "Zapisano Slot \(slot + 1) (\(bytes.count) B)"
+            self?.statusMessage = "Zapisano Slot \(slot + 1) (\(capped) B)"
             self?.refreshStatus()
             completion?()
         }
@@ -210,11 +228,28 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     func triggerSlot(_ slot: Int) {
         guard isConnected, let controlChar, slot >= 0, slot < 5 else { return }
         busy = true
-        statusMessage = "Uruchamiam Slot \(slot + 1) przez USB…"
-        // Wyślij komendę 0x02 (uruchomienie slotu jako HID)
+        let isApp = isSlotCApp(slot)
+        statusMessage = isApp
+            ? "Uruchamiam aplikację .c (Slot \(slot + 1))…"
+            : "Uruchamiam klawiaturę USB (Slot \(slot + 1))…"
         enqueueWrite(controlChar, Data([0x02, UInt8(slot)])) { [weak self] in
-            self?.busy = false
-            self?.statusMessage = "Uruchomiono Slot \(slot + 1) — podłącz kabel USB"
+            guard let self else { return }
+            self.busy = false
+            if isApp {
+                self.statusMessage = "Aplikacja .c działa na hubie (Slot \(slot + 1))"
+            } else {
+                self.statusMessage = self.usbConnected
+                    ? "Wysłano po USB (Slot \(slot + 1))"
+                    : "Uzbrojono Slot \(slot + 1) — podłącz kabel USB"
+            }
+            self.refreshStatus()
+        }
+    }
+
+    func stopRunning() {
+        guard isConnected, let controlChar else { return }
+        enqueueWrite(controlChar, Data([0x04])) { [weak self] in
+            self?.statusMessage = "Zatrzymano wykonywanie"
             self?.refreshStatus()
         }
     }

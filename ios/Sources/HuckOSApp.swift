@@ -1,3 +1,4 @@
+import Compression
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -372,14 +373,21 @@ private struct FlipperView: View {
 
                     HStack {
                         if activeSlot == 0 {
-                            Text("Główny program klawiatury (stały slot)")
+                            Label("Stały slot: Klawiatura USB HID", systemImage: "keyboard")
+                                .font(.caption)
+                                .foregroundStyle(.blue)
+                        } else if isSlotProgrammed(activeSlot) {
+                            let isC = hub.isSlotCApp(activeSlot, draft: draftScript)
+                            Label(
+                                isC ? "Aplikacja Huba (.c) — wykona się na hubie" : "Klawiatura USB HID (DuckyScript)",
+                                systemImage: isC ? "cpu" : "keyboard"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(isC ? .purple : .blue)
+                        } else {
+                            Text("Slot \(activeSlot + 1): Pusty slot (brak programu)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                        } else {
-                            let prog = isSlotProgrammed(activeSlot)
-                            Text(prog ? "Slot \(activeSlot + 1): Zapisana aplikacja (\(hub.slots[activeSlot].utf8.count) B)" : "Slot \(activeSlot + 1): Pusty slot (brak programu)")
-                                .font(.caption)
-                                .foregroundStyle(prog ? .primary : .secondary)
                         }
                         Spacer()
                         if activeSlot > 0 && isSlotProgrammed(activeSlot) {
@@ -465,15 +473,14 @@ private struct FlipperView: View {
                         }
 
                     case .code:
-                        // Przyciski szybkich komend
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 helperButton("STRINGLN ")
                                 helperButton("DELAY 500")
                                 helperButton("GUI r")
-                                helperButton("ENTER")
-                                helperButton("TAB")
-                                helperButton("CTRL SHIFT ESC")
+                                helperButton("hub_led(280, 100, 100);")
+                                helperButton("delay_ms(400);")
+                                helperButton("set_pixel(2, 2, 100);")
                             }
                         }
 
@@ -489,12 +496,14 @@ private struct FlipperView: View {
                 Section {
                     TextEditor(text: $draftScript)
                         .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 120)
+                        .frame(minHeight: 140)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
                     HStack {
-                        Text("DuckyScript: GUI, CTRL, ALT, SHIFT, STRING, STRINGLN, DELAY, ENTER, F1–F12")
+                        Text(activeSlot > 0 && HuckHubManager.isCApp(draftScript)
+                             ? "Tryb aplikacji .c (LED, matryca 5x5, dźwięk, pętle for/while)"
+                             : "Tryb DuckyScript (GUI, CTRL, ALT, SHIFT, STRING, STRINGLN, DELAY)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -508,7 +517,7 @@ private struct FlipperView: View {
                 }
 
                 // Wysyłanie i zarządzanie
-                Section("Wysyłanie na hub") {
+                Section("Wysyłanie i uruchamianie") {
                     Button {
                         hub.saveSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
                     } label: {
@@ -519,9 +528,19 @@ private struct FlipperView: View {
                     Button {
                         hub.saveAndRunSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
                     } label: {
-                        Label("Zapisz i uruchom po USB teraz", systemImage: "play.fill")
+                        let isApp = activeSlot > 0 && HuckHubManager.isCApp(draftScript)
+                        Label(
+                            isApp ? "Zapisz i uruchom aplikację .c" : "Zapisz i uruchom po USB teraz",
+                            systemImage: "play.fill"
+                        )
                     }
                     .disabled(!hub.isConnected || hub.busy || draftScript.utf8.count > hub.maxScriptBytes)
+
+                    if hub.hubMode == 2 || hub.hubMode == 3 {
+                        Button("Zatrzymaj aktualne działanie", role: .destructive) {
+                            hub.stopRunning()
+                        }
+                    }
 
                     if activeSlot > 0 {
                         Button("Wyczyść / Usuń program ze slotu \(activeSlot + 1)", role: .destructive) {
@@ -536,8 +555,8 @@ private struct FlipperView: View {
                     .disabled(!hub.isConnected || hub.busy)
                 }
 
-                Section("Trwały zapis w pamięci Flash") {
-                    Text("Skrypty i ikony działają od razu. Aby zapisały się na stałe w pamięci flash huba przed odłączeniem zasilania, przytrzymaj środkowy przycisk na hubie przez ok. 5 sekund (aż dioda zgaśnie).")
+                Section("Obsługa na samym hubie") {
+                    Text("• Lewo / Prawo: zmiana slotu 1–5 (na ekranie 5x5 widać przypisaną ikonę).\n• Środkowy przycisk (klik): sprawdza wybrany slot i odpala go (Slot 1 = klawiatura USB; Sloty 2–5 = zapisana aplikacja .c lub DuckyScript).\n• Przytrzymaj 5 s: trwały zapis do pamięci flash i wyłączenie huba.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -549,6 +568,14 @@ private struct FlipperView: View {
                 allowsMultipleSelection: false
             ) { result in
                 handleFileImport(result)
+            }
+            .alert("Błąd importu pliku", isPresented: Binding(
+                get: { importErrorMessage != nil },
+                set: { if !$0 { importErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(importErrorMessage ?? "")
             }
             .alert("Wyczyścić program ze slotu \(activeSlot + 1)?", isPresented: $confirmClearSlot) {
                 Button("Anuluj", role: .cancel) {}
@@ -590,6 +617,9 @@ private struct FlipperView: View {
 
     private func isSlotProgrammed(_ idx: Int) -> Bool {
         guard idx < hub.slots.count else { return false }
+        if idx == activeSlot {
+            return !draftScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         return !hub.slots[idx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -609,7 +639,6 @@ private struct FlipperView: View {
             return
         }
 
-        // Sprawdź czy to ZIP lub plik tekstowy / C
         if let extracted = ScriptFileImporter.extractScript(from: data, fileName: fileURL.lastPathComponent) {
             draftScript = extracted
             editorTab = .code
@@ -619,34 +648,79 @@ private struct FlipperView: View {
     }
 }
 
-// MARK: - Pomocnik odczytu plików .c / .ducky / .zip
+// MARK: - Pomocnik odczytu plików .c / .ducky / .zip (STORE i DEFLATE)
 enum ScriptFileImporter {
     static func extractScript(from data: Data, fileName: String) -> String? {
-        // Sprawdź nagłówek ZIP (PK\x03\x04)
         if data.count > 30 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04 {
             var offset = 0
-            while offset + 30 <= data.count {
-                if data[offset] == 0x50 && data[offset + 1] == 0x4B && data[offset + 2] == 0x03 && data[offset + 3] == 0x04 {
-                    let compMethod = UInt16(data[offset + 8]) | (UInt16(data[offset + 9]) << 8)
-                    let compSize = Int(UInt32(data[offset + 18]) | (UInt32(data[offset + 19]) << 8) | (UInt32(data[offset + 20]) << 16) | (UInt32(data[offset + 21]) << 24))
-                    let nameLen = Int(UInt16(data[offset + 26]) | (UInt16(data[offset + 27]) << 8))
-                    let extraLen = Int(UInt16(data[offset + 28]) | (UInt16(data[offset + 29]) << 8))
-                    let dataStart = offset + 30 + nameLen + extraLen
+            var fallbackText: String? = nil
 
-                    if compMethod == 0 && dataStart + compSize <= data.count && compSize > 0 {
-                        let chunk = data.subdata(in: dataStart..<(dataStart + compSize))
-                        if let str = String(data: chunk, encoding: .utf8) {
-                            return str
+            while offset + 30 <= data.count {
+                guard data[offset] == 0x50 && data[offset + 1] == 0x4B &&
+                      data[offset + 2] == 0x03 && data[offset + 3] == 0x04 else {
+                    break
+                }
+                let compMethod = UInt16(data[offset + 8]) | (UInt16(data[offset + 9]) << 8)
+                let compSize = Int(
+                    UInt32(data[offset + 18]) |
+                    (UInt32(data[offset + 19]) << 8) |
+                    (UInt32(data[offset + 20]) << 16) |
+                    (UInt32(data[offset + 21]) << 24)
+                )
+                let uncompSize = Int(
+                    UInt32(data[offset + 22]) |
+                    (UInt32(data[offset + 23]) << 8) |
+                    (UInt32(data[offset + 24]) << 16) |
+                    (UInt32(data[offset + 25]) << 24)
+                )
+                let nameLen = Int(UInt16(data[offset + 26]) | (UInt16(data[offset + 27]) << 8))
+                let extraLen = Int(UInt16(data[offset + 28]) | (UInt16(data[offset + 29]) << 8))
+                let nameStart = offset + 30
+                let dataStart = nameStart + nameLen + extraLen
+
+                let entryName: String
+                if nameStart + nameLen <= data.count {
+                    entryName = String(data: data.subdata(in: nameStart..<(nameStart + nameLen)), encoding: .utf8) ?? ""
+                } else {
+                    entryName = ""
+                }
+
+                if dataStart + compSize <= data.count && compSize > 0 {
+                    var extractedData: Data? = nil
+                    if compMethod == 0 {
+                        extractedData = data.subdata(in: dataStart..<(dataStart + compSize))
+                    } else if compMethod == 8 {
+                        let outCap = max(uncompSize + 64, compSize * 4)
+                        let compSlice = data.subdata(in: dataStart..<(dataStart + compSize))
+                        var dst = [UInt8](repeating: 0, count: outCap)
+                        let decodedCount = compSlice.withUnsafeBytes { rawBuf -> Int in
+                            guard let srcPtr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                                return 0
+                            }
+                            return compression_decode_buffer(&dst, outCap, srcPtr, compSlice.count, nil, COMPRESSION_ZLIB)
+                        }
+                        if decodedCount > 0 {
+                            extractedData = Data(dst[0..<decodedCount])
                         }
                     }
-                    offset = max(offset + 1, dataStart + compSize)
-                } else {
-                    offset += 1
+
+                    if let extractedData, let text = String(data: extractedData, encoding: .utf8) {
+                        if entryName.hasSuffix(".c") || entryName.hasSuffix(".h") || entryName.hasSuffix(".ducky") {
+                            return text
+                        }
+                        if fallbackText == nil && !entryName.hasPrefix("__MACOSX") {
+                            fallbackText = text
+                        }
+                    }
                 }
+                offset = max(offset + 30, dataStart + compSize)
+            }
+
+            if let fallbackText {
+                return fallbackText
             }
         }
 
-        // Pliki tekstowe, kod .c, .h, .ducky
         return String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .ascii)
             ?? String(data: data, encoding: .isoLatin1)

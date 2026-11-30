@@ -94,9 +94,80 @@ enum HuckPresets {
 
     static let all: [HuckPreset] = [
         HuckPreset(
-            title: "Fioletowa dioda (Purple Blink)",
-            subtitle: "Przykładowa aplikacja: fioletowy wskaźnik na hubie",
-            script: "GUI r\nDELAY 800\nSTRINGLN powershell -NoExit -Command \"Write-Host '[HuckOS] Aplikacja Slot: Miganie fioletowa dioda na SPIKE Hub' -ForegroundColor Magenta\""
+            title: "Aplikacja C: Fioletowa dioda LED",
+            subtitle: "Mruga diodą na fioletowo na hubie (Sloty 2–5)",
+            script: """
+            #include <pbdrv/led.h>
+            #include <pbio/color.h>
+            #include <pbio/os.h>
+
+            #define PBIO_COLOR_PURPLE_VIOLET PBIO_COLOR_ENCODE(280, 100, 100)
+
+            pbio_error_t purple_blink_thread(pbio_os_state_t *state, void *context) {
+                static pbdrv_led_dev_t *status_led = NULL;
+                static pbio_os_timer_t timer;
+                static uint8_t step = 0;
+                static bool light_on = false;
+
+                PBIO_OS_ASYNC_BEGIN(state);
+
+                pbdrv_led_get_dev(0, &status_led);
+
+                for (step = 0; step < 20; step++) {
+                    light_on = !light_on;
+                    if (light_on) {
+                        pbdrv_led_set_hsv(status_led, PBIO_COLOR_PURPLE_VIOLET);
+                    } else {
+                        pbdrv_led_set_hsv(status_led, PBIO_COLOR_NONE);
+                    }
+                    PBIO_OS_AWAIT_MS(state, &timer, 400);
+                }
+
+                pbdrv_led_set_hsv(status_led, PBIO_COLOR_NONE);
+                PBIO_OS_ASYNC_END(PBIO_SUCCESS);
+            }
+            """
+        ),
+        HuckPreset(
+            title: "Aplikacja C: Tęcza RGB + Beep",
+            subtitle: "Płynna tęcza diody huba i sygnał dźwiękowy (Sloty 2–5)",
+            script: """
+            #include <pbdrv/led.h>
+            #include <pbdrv/sound.h>
+            #include <pbio/color.h>
+            #include <pbio/os.h>
+
+            void app(void) {
+                pbdrv_beep_start(880, 80);
+                delay_ms(120);
+                pbdrv_sound_stop();
+                for (int h = 0; h < 360; h = h + 10) {
+                    hub_led(h, 100, 100);
+                    delay_ms(60);
+                }
+                hub_led(0, 0, 0);
+            }
+            """
+        ),
+        HuckPreset(
+            title: "Aplikacja C: Animacja 5x5 LED",
+            subtitle: "Animuje piksele na matrycy 5x5 huba (Sloty 2–5)",
+            script: """
+            #include <pbio/light_matrix.h>
+            #include <pbio/os.h>
+
+            void app(void) {
+                clear_matrix();
+                for (int r = 0; r < 5; r++) {
+                    for (int c = 0; c < 5; c++) {
+                        set_pixel(r, c, 100);
+                        delay_ms(70);
+                    }
+                }
+                delay_ms(300);
+                clear_matrix();
+            }
+            """
         ),
         HuckPreset(
             title: "Otwórz stronę (Windows)",

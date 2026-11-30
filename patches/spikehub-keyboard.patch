@@ -853,12 +853,12 @@ index 2769e6b..e3649e3 100644
  }
 diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
 new file mode 100644
-index 0000000..5b91ecd
+index 0000000..eb279f3
 --- /dev/null
 +++ b/lib/pbio/include/huck.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,95 @@
 +// SPDX-License-Identifier: MIT
-+// Huck-OS: USB HID keyboard & Flipper-style DuckyScript engine for SPIKE Hub.
++// Huck-OS: USB HID keyboard, Flipper DuckyScript engine & C App VM for SPIKE Hub.
 +#ifndef HUCK_H
 +#define HUCK_H
 +
@@ -866,10 +866,10 @@ index 0000000..5b91ecd
 +#include <stddef.h>
 +#include <stdint.h>
 +
-+#define HUCK_NAME           "keyboard"
-+#define HUCK_NUM_SLOTS      5
-+#define HUCK_SLOT_MAX       8192
-+#define HUCK_MAGIC          0x4B435548u // "HUCK"
++#define HUCK_NAME               "keyboard"
++#define HUCK_NUM_SLOTS          5
++#define HUCK_SLOT_MAX           4096
++#define HUCK_MAGIC              0x4B435548u // "HUCK"
 +#define HUCK_DEFAULT_CHAR_DELAY 12
 +#define HUCK_DEFAULT_HOLD_MS    4
 +
@@ -877,6 +877,7 @@ index 0000000..5b91ecd
 +    HUCK_MODE_IDLE = 0,     // Waiting (white light), Pybricks USB, Bluetooth quiet.
 +    HUCK_MODE_APP = 1,      // Green blinking, waiting for iOS app / Pybricks Code.
 +    HUCK_MODE_KEYBOARD = 2, // Red, USB HID keyboard over cable.
++    HUCK_MODE_RUN_APP = 3,  // Running a .c Hub application directly on SPIKE Hub.
 +} huck_mode_t;
 +
 +typedef enum {
@@ -929,6 +930,7 @@ index 0000000..5b91ecd
 +extern volatile uint8_t huck_last_result;
 +extern volatile uint8_t huck_last_slot;
 +
++void huck_app_init(void);
 +void huck_store_ensure_init(void);
 +void huck_store_reset(void);
 +const char *huck_store_get_script(uint8_t slot, uint16_t *out_len);
@@ -940,6 +942,7 @@ index 0000000..5b91ecd
 +uint8_t huck_store_get_char_delay(void);
 +uint8_t huck_store_get_key_hold(void);
 +void huck_display_slot_icon(uint8_t slot, uint8_t brightness);
++bool huck_slot_is_app(uint8_t slot);
 +
 +void huck_trigger_slot(uint8_t slot, bool return_to_app);
 +void huck_stop(void);
@@ -950,7 +953,7 @@ index 0000000..5b91ecd
 +
 +#endif // HUCK_H
 diff --git a/lib/pbio/platform/prime_hub_f4/pbsysconfig.h b/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
-index ac43fef..7ccfdbc 100644
+index ac43fef..3a62829 100644
 --- a/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
 +++ b/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
 @@ -23,7 +23,7 @@
@@ -958,12 +961,12 @@ index ac43fef..7ccfdbc 100644
  #define PBSYS_CONFIG_STORAGE                        (1)
  #define PBSYS_CONFIG_STORAGE_NUM_SLOTS              (5)
 -#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (512)
-+#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (2048)
++#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (24576)
  #define PBSYS_CONFIG_STATUS_LIGHT                   (1)
  #define PBSYS_CONFIG_STATUS_LIGHT_BATTERY           (1)
  #define PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH         (1)
 diff --git a/lib/pbio/platform/prime_hub_h5/pbsysconfig.h b/lib/pbio/platform/prime_hub_h5/pbsysconfig.h
-index 2d2150f..03bfcb4 100644
+index 2d2150f..f64aa6f 100644
 --- a/lib/pbio/platform/prime_hub_h5/pbsysconfig.h
 +++ b/lib/pbio/platform/prime_hub_h5/pbsysconfig.h
 @@ -23,7 +23,7 @@
@@ -971,12 +974,34 @@ index 2d2150f..03bfcb4 100644
  #define PBSYS_CONFIG_STORAGE                        (1)
  #define PBSYS_CONFIG_STORAGE_NUM_SLOTS              (5)
 -#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (512)
-+#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (2048)
++#define PBSYS_CONFIG_STORAGE_USER_DATA_SIZE         (24576)
  #define PBSYS_CONFIG_STATUS_LIGHT                   (1)
  #define PBSYS_CONFIG_STATUS_LIGHT_BATTERY           (1)
  #define PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH         (1)
+diff --git a/lib/pbio/sys/core.c b/lib/pbio/sys/core.c
+index 9f76711..2c99a05 100644
+--- a/lib/pbio/sys/core.c
++++ b/lib/pbio/sys/core.c
+@@ -21,6 +21,7 @@
+ #include "storage.h"
+ #include "program_stop.h"
+ #include <pbsys/telemetry.h>
++#include <huck.h>
+ 
+ static pbio_os_process_t pbsys_system_poll_process;
+ 
+@@ -58,6 +59,9 @@ void pbsys_init(void) {
+     pbsys_hmi_init();
+     pbsys_host_init();
+     pbsys_status_light_init();
++    #if PBSYS_CONFIG_STORAGE
++    huck_app_init();
++    #endif
+ 
+     pbio_os_process_start(&pbsys_system_poll_process, pbsys_system_poll_process_thread, NULL);
+ 
 diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
-index 57eac8d..74e2147 100644
+index 57eac8d..cbdeb13 100644
 --- a/lib/pbio/sys/hmi_pup.c
 +++ b/lib/pbio/sys/hmi_pup.c
 @@ -12,6 +12,7 @@
@@ -1029,7 +1054,18 @@ index 57eac8d..74e2147 100644
      pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
  
      // Always start by setting initial connection state indications.
-@@ -298,15 +301,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -262,7 +265,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+ 
+         // Visually indicate current state on supported hubs.
+         #if PBIO_CONFIG_LIGHT_MATRIX
+-        light_matrix_show_idle_ui(100);
++        if (huck_mode != HUCK_MODE_RUN_APP) {
++            light_matrix_show_idle_ui(100);
++        }
+         #endif
+ 
+         pbsys_hmi_host_update_indications();
+@@ -298,15 +303,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
              }
  
              // Wait condition: button pressed, program start requested, or connection change.
@@ -1057,7 +1093,7 @@ index 57eac8d..74e2147 100644
              PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
              continue;
          }
-@@ -318,34 +329,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -318,34 +331,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          }
  
          #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
@@ -1097,13 +1133,31 @@ index 57eac8d..74e2147 100644
              continue;
          }
          #endif // PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
-@@ -363,16 +353,25 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -353,26 +345,46 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         #if PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
+         // On right, increment slot when possible, then start waiting on new inputs.
+         if (pbdrv_button_get_pressed() & PBIO_BUTTON_RIGHT) {
++            if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++                huck_stop();
++                huck_done = false;
++            }
+             pbsys_status_increment_selected_slot(true);
+             continue;
+         }
+         // On left, decrement slot when possible, then start waiting on new inputs.
+         if (pbdrv_button_get_pressed() & PBIO_BUTTON_LEFT) {
++            if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++                huck_stop();
++                huck_done = false;
++            }
+             pbsys_status_increment_selected_slot(false);
+             continue;
          }
          #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
  
 -        // On center, attempt to start program.
-+        // Center button: a click toggles USB keyboard mode, holding it for two
-+        // seconds waits for the iOS app. Keeping it held (5 s) turns the hub off.
++        // Center button: short click inspects selected slot and runs it (keyboard on Slot 1,
++        // or C Hub App / keyboard on Slots 2-5). Hold 2 s for iOS app mode, 5 s to turn off.
          if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
 -            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
 -            if (err == PBIO_SUCCESS) {
@@ -1112,15 +1166,18 @@ index 57eac8d..74e2147 100644
 +            pbio_os_timer_set(&press_timer, 2000);
 +            PBIO_OS_AWAIT_UNTIL(state, !pbdrv_button_get_pressed() || pbio_os_timer_is_expired(&press_timer));
 +
-+            huck_return_to_app = false;
 +            if (pbio_os_timer_is_expired(&press_timer)) {
++                huck_return_to_app = false;
 +                huck_mode = HUCK_MODE_APP;
-+            } else if (huck_mode == HUCK_MODE_IDLE) {
-+                huck_mode = HUCK_MODE_KEYBOARD;
++            } else if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++                huck_stop();
++                huck_done = false;
++                huck_return_to_app = false;
++                huck_mode = HUCK_MODE_IDLE;
              } else {
 -                DEBUG_PRINT("Requested program not available.\n");
 -                // We can run an animation here to indicate that the program is not available.
-+                huck_mode = HUCK_MODE_IDLE;
++                huck_trigger_slot((uint8_t)pbsys_status_get_selected_slot(), false);
              }
 +            pbio_os_request_poll();
 +
@@ -1130,7 +1187,7 @@ index 57eac8d..74e2147 100644
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
-@@ -388,6 +387,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -388,6 +400,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          pbdrv_button_get_pressed();
      }));
  
@@ -1142,21 +1199,26 @@ index 57eac8d..74e2147 100644
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
 diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
 new file mode 100644
-index 0000000..3fa8bd2
+index 0000000..588eab7
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,1712 @@
 +// SPDX-License-Identifier: MIT
-+// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine, and parser for SPIKE Hub.
++// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine,
++// DuckyScript parser, and Mini-C Hub App VM for SPIKE Hub.
 +
 +#include <pbsys/config.h>
 +#include <pbsys/light.h>
 +#include <pbsys/status.h>
 +#include <pbsys/storage.h>
++#include <pbdrv/button.h>
++#include <pbdrv/led.h>
++#include <pbdrv/sound.h>
++#include <pbdrv/usb.h>
++#include <pbio/color.h>
 +#include <pbio/light_matrix.h>
 +#include <pbio/os.h>
 +#include <pbio/util.h>
-+#include <pbdrv/usb.h>
 +#include <huck.h>
 +#include <stdbool.h>
 +#include <stddef.h>
@@ -1165,12 +1227,17 @@ index 0000000..3fa8bd2
 +
 +#if PBSYS_CONFIG_STORAGE
 +
++_Static_assert(sizeof(huck_store_t) <= PBSYS_CONFIG_STORAGE_USER_DATA_SIZE,
++               "huck_store_t exceeds PBSYS_CONFIG_STORAGE_USER_DATA_SIZE");
++
 +volatile uint8_t huck_mode = HUCK_MODE_IDLE;
 +volatile bool huck_done = false;
 +volatile bool huck_return_to_app = false;
 +volatile uint8_t huck_io_slot = 0;
 +volatile uint8_t huck_last_result = HUCK_RES_NONE;
 +volatile uint8_t huck_last_slot = 0;
++
++static volatile bool huck_app_restart = false;
 +
 +static const uint8_t default_icons[HUCK_NUM_SLOTS][5] = {
 +    // Slot 0: Keyboard
@@ -1388,26 +1455,1183 @@ index 0000000..3fa8bd2
 +#endif
 +}
 +
++static bool str_contains(const char *hay, size_t hay_len, const char *needle) {
++    size_t nlen = strlen(needle);
++    if (nlen == 0 || hay_len < nlen) {
++        return false;
++    }
++    for (size_t i = 0; i <= hay_len - nlen; i++) {
++        if (memcmp(hay + i, needle, nlen) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool huck_slot_is_app(uint8_t slot) {
++    // Slot 1 (index 0) is always reserved as the primary USB HID keyboard slot.
++    if (slot == 0 || slot >= HUCK_NUM_SLOTS) {
++        return false;
++    }
++    uint16_t len = 0;
++    const char *src = huck_store_get_script(slot, &len);
++    if (!src || len == 0) {
++        return false;
++    }
++    if (str_contains(src, len, "#HUCK_APP") ||
++        str_contains(src, len, "#include") ||
++        str_contains(src, len, "pbdrv_led_") ||
++        str_contains(src, len, "pbio_light_matrix_") ||
++        str_contains(src, len, "PBIO_OS_ASYNC_BEGIN") ||
++        str_contains(src, len, "PBIO_OS_AWAIT_MS") ||
++        str_contains(src, len, "pbio_os_delay_ms") ||
++        str_contains(src, len, "pbdrv_beep_start") ||
++        str_contains(src, len, "hub_led(") ||
++        str_contains(src, len, "set_pixel(") ||
++        str_contains(src, len, "int main(") ||
++        str_contains(src, len, "void main(") ||
++        str_contains(src, len, "void app(") ||
++        str_contains(src, len, "for (") ||
++        str_contains(src, len, "for(") ||
++        str_contains(src, len, "while (") ||
++        str_contains(src, len, "while(")) {
++        return true;
++    }
++    return false;
++}
++
 +void huck_trigger_slot(uint8_t slot, bool return_to_app) {
 +    if (slot >= HUCK_NUM_SLOTS) {
 +        slot = 0;
 +    }
 +    pbsys_status_set_selected_slot(slot);
 +    huck_io_slot = slot;
-+    huck_display_slot_icon(slot, 100);
++    huck_last_slot = slot;
++    huck_last_result = HUCK_RES_NONE;
++    huck_done = false;
 +    huck_return_to_app = return_to_app;
-+    huck_mode = HUCK_MODE_KEYBOARD;
++    huck_display_slot_icon(slot, 100);
++
++    if (huck_slot_is_app(slot)) {
++        huck_app_restart = true;
++        huck_mode = HUCK_MODE_RUN_APP;
++    } else {
++        huck_mode = HUCK_MODE_KEYBOARD;
++    }
 +    pbio_os_request_poll();
 +}
 +
 +void huck_stop(void) {
++    pbdrv_sound_stop();
 +    huck_mode = HUCK_MODE_IDLE;
 +    huck_last_result = HUCK_RES_ABORTED;
++    huck_done = true;
 +    pbio_os_request_poll();
 +}
 +
++// ============================================================================
++// Mini-C Hub App Interpreter / VM (non-blocking pbio_os protothread)
++// ============================================================================
 +
-+// DuckyScript parser and keyboard map.
++#define HUCK_VM_MAX_VARS   24
++#define HUCK_VM_MAX_NAME   32
++#define HUCK_VM_MAX_FRAMES 8
++
++typedef struct {
++    char name[HUCK_VM_MAX_NAME];
++    int32_t val;
++} huck_vm_sym_t;
++
++typedef enum {
++    HUCK_FRAME_BLOCK = 0,
++    HUCK_FRAME_FOR = 1,
++    HUCK_FRAME_WHILE = 2,
++} huck_frame_kind_t;
++
++typedef struct {
++    huck_frame_kind_t kind;
++    size_t cond_pos;
++    size_t step_pos;
++    size_t body_pos;
++    bool skip_else;
++} huck_vm_frame_t;
++
++typedef struct {
++    const char *src;
++    size_t len;
++    size_t pc;
++    huck_vm_sym_t vars[HUCK_VM_MAX_VARS];
++    uint8_t var_count;
++    huck_vm_sym_t consts[HUCK_VM_MAX_VARS];
++    uint8_t const_count;
++    huck_vm_frame_t frames[HUCK_VM_MAX_FRAMES];
++    uint8_t frame_depth;
++    bool last_if_taken;
++    bool has_last_if;
++} huck_vm_t;
++
++typedef enum {
++    HUCK_VM_OK = 0,
++    HUCK_VM_YIELD = 1,
++    HUCK_VM_DONE = 2,
++} huck_vm_res_t;
++
++static bool is_ident_start(char c) {
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
++}
++
++static bool is_ident_char(char c) {
++    return is_ident_start(c) || (c >= '0' && c <= '9');
++}
++
++static void vm_skip_ws(const char *src, size_t len, size_t *pos) {
++    while (*pos < len) {
++        char c = src[*pos];
++        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
++            (*pos)++;
++        } else if (c == '/' && *pos + 1 < len && src[*pos + 1] == '/') {
++            *pos += 2;
++            while (*pos < len && src[*pos] != '\n') {
++                (*pos)++;
++            }
++        } else if (c == '/' && *pos + 1 < len && src[*pos + 1] == '*') {
++            *pos += 2;
++            while (*pos + 1 < len && !(src[*pos] == '*' && src[*pos + 1] == '/')) {
++                (*pos)++;
++            }
++            if (*pos + 1 < len) {
++                *pos += 2;
++            } else {
++                *pos = len;
++            }
++        } else {
++            break;
++        }
++    }
++}
++
++static bool vm_peek_ident(huck_vm_t *vm, size_t pos, char *out, size_t *end_pos) {
++    vm_skip_ws(vm->src, vm->len, &pos);
++    if (pos >= vm->len || !is_ident_start(vm->src[pos])) {
++        return false;
++    }
++    size_t n = 0;
++    while (pos < vm->len && is_ident_char(vm->src[pos])) {
++        if (n + 1 < HUCK_VM_MAX_NAME) {
++            out[n++] = vm->src[pos];
++        }
++        pos++;
++    }
++    out[n] = '\0';
++    if (end_pos) {
++        *end_pos = pos;
++    }
++    return true;
++}
++
++static bool vm_match_char(huck_vm_t *vm, char ch) {
++    size_t p = vm->pc;
++    vm_skip_ws(vm->src, vm->len, &p);
++    if (p < vm->len && vm->src[p] == ch) {
++        vm->pc = p + 1;
++        return true;
++    }
++    return false;
++}
++
++static void vm_set_sym(huck_vm_sym_t *arr, uint8_t *count, const char *name, int32_t val) {
++    for (uint8_t i = 0; i < *count; i++) {
++        if (strcmp(arr[i].name, name) == 0) {
++            arr[i].val = val;
++            return;
++        }
++    }
++    if (*count < HUCK_VM_MAX_VARS) {
++        size_t l = strlen(name);
++        if (l >= HUCK_VM_MAX_NAME) {
++            l = HUCK_VM_MAX_NAME - 1;
++        }
++        memcpy(arr[*count].name, name, l);
++        arr[*count].name[l] = '\0';
++        arr[*count].val = val;
++        (*count)++;
++    }
++}
++
++static bool vm_get_sym(const huck_vm_sym_t *arr, uint8_t count, const char *name, int32_t *out) {
++    for (uint8_t i = 0; i < count; i++) {
++        if (strcmp(arr[i].name, name) == 0) {
++            *out = arr[i].val;
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool vm_builtin_const(const char *name, int32_t *out) {
++    if (strcmp(name, "true") == 0) { *out = 1; return true; }
++    if (strcmp(name, "false") == 0 || strcmp(name, "NULL") == 0 || strcmp(name, "PBIO_SUCCESS") == 0) {
++        *out = 0;
++        return true;
++    }
++    if (strcmp(name, "PBIO_ERROR_NO_DEV") == 0 || strcmp(name, "PBIO_ERROR_FAILED") == 0) {
++        *out = -1;
++        return true;
++    }
++    if (strcmp(name, "PBIO_COLOR_NONE") == 0) { *out = (int32_t)PBIO_COLOR_NONE; return true; }
++    if (strcmp(name, "PBIO_COLOR_BLACK") == 0) { *out = (int32_t)PBIO_COLOR_BLACK; return true; }
++    if (strcmp(name, "PBIO_COLOR_GRAY") == 0) { *out = (int32_t)PBIO_COLOR_GRAY; return true; }
++    if (strcmp(name, "PBIO_COLOR_WHITE") == 0) { *out = (int32_t)PBIO_COLOR_WHITE; return true; }
++    if (strcmp(name, "PBIO_COLOR_RED") == 0) { *out = (int32_t)PBIO_COLOR_RED; return true; }
++    if (strcmp(name, "PBIO_COLOR_ORANGE") == 0) { *out = (int32_t)PBIO_COLOR_ORANGE; return true; }
++    if (strcmp(name, "PBIO_COLOR_YELLOW") == 0) { *out = (int32_t)PBIO_COLOR_YELLOW; return true; }
++    if (strcmp(name, "PBIO_COLOR_GREEN") == 0) { *out = (int32_t)PBIO_COLOR_GREEN; return true; }
++    if (strcmp(name, "PBIO_COLOR_CYAN") == 0) { *out = (int32_t)PBIO_COLOR_CYAN; return true; }
++    if (strcmp(name, "PBIO_COLOR_BLUE") == 0) { *out = (int32_t)PBIO_COLOR_BLUE; return true; }
++    if (strcmp(name, "PBIO_COLOR_VIOLET") == 0) { *out = (int32_t)PBIO_COLOR_VIOLET; return true; }
++    if (strcmp(name, "PBIO_COLOR_MAGENTA") == 0) { *out = (int32_t)PBIO_COLOR_MAGENTA; return true; }
++    if (strcmp(name, "PBIO_BUTTON_LEFT") == 0) { *out = (int32_t)PBIO_BUTTON_LEFT; return true; }
++    if (strcmp(name, "PBIO_BUTTON_RIGHT") == 0) { *out = (int32_t)PBIO_BUTTON_RIGHT; return true; }
++    if (strcmp(name, "PBIO_BUTTON_CENTER") == 0) { *out = (int32_t)PBIO_BUTTON_CENTER; return true; }
++    return false;
++}
++
++static int32_t vm_eval_expr(huck_vm_t *vm);
++
++static bool vm_is_c_type_kw(const char *id) {
++    return strcmp(id, "static") == 0 || strcmp(id, "const") == 0 ||
++           strcmp(id, "void") == 0 || strcmp(id, "int") == 0 ||
++           strcmp(id, "bool") == 0 || strcmp(id, "char") == 0 ||
++           strcmp(id, "uint8_t") == 0 || strcmp(id, "uint16_t") == 0 ||
++           strcmp(id, "uint32_t") == 0 || strcmp(id, "int32_t") == 0 ||
++           strcmp(id, "size_t") == 0 || strcmp(id, "pbio_color_t") == 0 ||
++           strcmp(id, "pbio_error_t") == 0 || strcmp(id, "pbio_os_timer_t") == 0 ||
++           strcmp(id, "pbio_os_state_t") == 0 || strcmp(id, "pbdrv_led_dev_t") == 0 ||
++           strcmp(id, "pbio_light_matrix_t") == 0;
++}
++
++static int32_t vm_call_func(huck_vm_t *vm, const char *name, int32_t *args, const char *ref_names[6], uint8_t argc, uint32_t *out_delay_ms, bool *is_delay) {
++    if (out_delay_ms) *out_delay_ms = 0;
++    if (is_delay) *is_delay = false;
++
++    if (strcmp(name, "PBIO_COLOR_ENCODE") == 0 && argc >= 3) {
++        return (int32_t)PBIO_COLOR_ENCODE((uint32_t)args[0], (uint32_t)args[1], (uint32_t)args[2]);
++    }
++    if (strcmp(name, "pbdrv_led_get_dev") == 0 && argc >= 2) {
++        pbdrv_led_dev_t *led = NULL;
++        pbio_error_t err = pbdrv_led_get_dev((uint8_t)args[0], &led);
++        if (err == PBIO_SUCCESS && ref_names[1][0] != '\0') {
++            vm_set_sym(vm->vars, &vm->var_count, ref_names[1], args[0] + 1);
++        }
++        return (int32_t)err;
++    }
++    if (strcmp(name, "pbdrv_led_set_hsv") == 0 && argc >= 2) {
++        pbdrv_led_dev_t *led = NULL;
++        uint8_t id = (args[0] > 0 && args[0] <= 4) ? (uint8_t)(args[0] - 1) : 0;
++        if (pbdrv_led_get_dev(id, &led) == PBIO_SUCCESS && led) {
++            pbdrv_led_set_hsv(led, (pbio_color_t)args[1]);
++        }
++        return 0;
++    }
++    if ((strcmp(name, "hub_led") == 0 || strcmp(name, "led_hsv") == 0) && argc >= 3) {
++        pbdrv_led_dev_t *led = NULL;
++        if (pbdrv_led_get_dev(0, &led) == PBIO_SUCCESS && led) {
++            pbdrv_led_set_hsv(led, (pbio_color_t)PBIO_COLOR_ENCODE((uint32_t)args[0], (uint32_t)args[1], (uint32_t)args[2]));
++        }
++        return 0;
++    }
++    if (strcmp(name, "pbio_light_matrix_set_pixel") == 0 && argc >= 4) {
++        #if PBIO_CONFIG_LIGHT_MATRIX
++        if (pbsys_hub_light_matrix) {
++            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, (uint8_t)args[1], (uint8_t)args[2], (uint8_t)args[3], true);
++        }
++        #endif
++        return 0;
++    }
++    if (strcmp(name, "set_pixel") == 0 && argc >= 3) {
++        #if PBIO_CONFIG_LIGHT_MATRIX
++        if (pbsys_hub_light_matrix) {
++            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, (uint8_t)args[0], (uint8_t)args[1], (uint8_t)args[2], true);
++        }
++        #endif
++        return 0;
++    }
++    if (strcmp(name, "pbio_light_matrix_clear") == 0 || strcmp(name, "clear_matrix") == 0) {
++        #if PBIO_CONFIG_LIGHT_MATRIX
++        if (pbsys_hub_light_matrix) {
++            pbio_light_matrix_clear(pbsys_hub_light_matrix);
++        }
++        #endif
++        return 0;
++    }
++    if (strcmp(name, "pbdrv_beep_start") == 0 && argc >= 1) {
++        uint16_t atten = argc >= 2 ? (uint16_t)args[1] : 100;
++        pbdrv_beep_start((uint32_t)args[0], atten);
++        return 0;
++    }
++    if (strcmp(name, "beep") == 0 && argc >= 1) {
++        pbdrv_beep_start((uint32_t)args[0], argc >= 2 ? (uint16_t)args[1] : 100);
++        return 0;
++    }
++    if (strcmp(name, "pbdrv_sound_stop") == 0 || strcmp(name, "beep_stop") == 0) {
++        pbdrv_sound_stop();
++        return 0;
++    }
++    if (strcmp(name, "pbdrv_button_get_pressed") == 0) {
++        return (int32_t)pbdrv_button_get_pressed();
++    }
++    if (strcmp(name, "PBIO_OS_AWAIT_MS") == 0 && argc >= 3) {
++        if (is_delay) *is_delay = true;
++        if (out_delay_ms) *out_delay_ms = args[2] > 0 ? (uint32_t)args[2] : 1;
++        return 0;
++    }
++    if ((strcmp(name, "pbio_os_delay_ms") == 0 || strcmp(name, "delay_ms") == 0 ||
++         strcmp(name, "delay") == 0 || strcmp(name, "msleep") == 0) && argc >= 1) {
++        if (is_delay) *is_delay = true;
++        if (out_delay_ms) *out_delay_ms = args[0] > 0 ? (uint32_t)args[0] : 1;
++        return 0;
++    }
++    return 0;
++}
++
++static uint32_t vm_pending_delay_ms = 0;
++static bool vm_pending_delay = false;
++
++static int32_t vm_eval_primary(huck_vm_t *vm) {
++    vm_skip_ws(vm->src, vm->len, &vm->pc);
++    if (vm->pc >= vm->len) {
++        return 0;
++    }
++    char c = vm->src[vm->pc];
++
++    if (c == '(') {
++        // Check if C cast like (uint8_t) or (int)
++        size_t save = vm->pc;
++        vm->pc++;
++        char kw[HUCK_VM_MAX_NAME];
++        size_t kw_end = 0;
++        if (vm_peek_ident(vm, vm->pc, kw, &kw_end) && vm_is_c_type_kw(kw)) {
++            vm_skip_ws(vm->src, vm->len, &kw_end);
++            while (kw_end < vm->len && vm->src[kw_end] == '*') {
++                kw_end++;
++                vm_skip_ws(vm->src, vm->len, &kw_end);
++            }
++            if (kw_end < vm->len && vm->src[kw_end] == ')') {
++                vm->pc = kw_end + 1;
++                return vm_eval_primary(vm);
++            }
++        }
++        vm->pc = save + 1;
++        int32_t val = vm_eval_expr(vm);
++        vm_match_char(vm, ')');
++        return val;
++    }
++
++    if (c == '\'') {
++        vm->pc++;
++        int32_t ch = 0;
++        if (vm->pc < vm->len) {
++            ch = (uint8_t)vm->src[vm->pc++];
++        }
++        if (vm->pc < vm->len && vm->src[vm->pc] == '\'') {
++            vm->pc++;
++        }
++        return ch;
++    }
++
++    if (c >= '0' && c <= '9') {
++        uint32_t v = 0;
++        if (c == '0' && vm->pc + 1 < vm->len && (vm->src[vm->pc + 1] == 'x' || vm->src[vm->pc + 1] == 'X')) {
++            vm->pc += 2;
++            while (vm->pc < vm->len) {
++                char h = vm->src[vm->pc];
++                if (h >= '0' && h <= '9') v = (v << 4) | (uint32_t)(h - '0');
++                else if (h >= 'a' && h <= 'f') v = (v << 4) | (uint32_t)(h - 'a' + 10);
++                else if (h >= 'A' && h <= 'F') v = (v << 4) | (uint32_t)(h - 'A' + 10);
++                else break;
++                vm->pc++;
++            }
++        } else if (c == '0' && vm->pc + 1 < vm->len && (vm->src[vm->pc + 1] == 'b' || vm->src[vm->pc + 1] == 'B')) {
++            vm->pc += 2;
++            while (vm->pc < vm->len && (vm->src[vm->pc] == '0' || vm->src[vm->pc] == '1')) {
++                v = (v << 1) | (uint32_t)(vm->src[vm->pc] - '0');
++                vm->pc++;
++            }
++        } else {
++            while (vm->pc < vm->len && vm->src[vm->pc] >= '0' && vm->src[vm->pc] <= '9') {
++                v = v * 10u + (uint32_t)(vm->src[vm->pc] - '0');
++                vm->pc++;
++            }
++        }
++        while (vm->pc < vm->len && (vm->src[vm->pc] == 'u' || vm->src[vm->pc] == 'U' || vm->src[vm->pc] == 'l' || vm->src[vm->pc] == 'L')) {
++            vm->pc++;
++        }
++        return (int32_t)v;
++    }
++
++    if (is_ident_start(c)) {
++        char id[HUCK_VM_MAX_NAME];
++        size_t end_pos = vm->pc;
++        vm_peek_ident(vm, vm->pc, id, &end_pos);
++        vm->pc = end_pos;
++
++        if (vm_match_char(vm, '(')) {
++            int32_t args[6] = { 0 };
++            char ref_names[6][HUCK_VM_MAX_NAME];
++            const char *ref_ptrs[6];
++            for (int i = 0; i < 6; i++) {
++                ref_names[i][0] = '\0';
++                ref_ptrs[i] = ref_names[i];
++            }
++            uint8_t argc = 0;
++            if (!vm_match_char(vm, ')')) {
++                for (;;) {
++                    size_t ap = vm->pc;
++                    vm_skip_ws(vm->src, vm->len, &ap);
++                    if (ap < vm->len && vm->src[ap] == '&' && argc < 6) {
++                        size_t np = ap + 1;
++                        vm_peek_ident(vm, np, ref_names[argc], NULL);
++                    }
++                    int32_t av = vm_eval_expr(vm);
++                    if (argc < 6) {
++                        args[argc++] = av;
++                    }
++                    if (!vm_match_char(vm, ',')) {
++                        vm_match_char(vm, ')');
++                        break;
++                    }
++                }
++            }
++            uint32_t dms = 0;
++            bool is_d = false;
++            int32_t res = vm_call_func(vm, id, args, ref_ptrs, argc, &dms, &is_d);
++            if (is_d) {
++                vm_pending_delay = true;
++                vm_pending_delay_ms = dms;
++            }
++            return res;
++        }
++
++        // Check postfix ++ / --
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p + 1 < vm->len && vm->src[p] == '+' && vm->src[p + 1] == '+') {
++            int32_t v = 0;
++            vm_get_sym(vm->vars, vm->var_count, id, &v);
++            vm_set_sym(vm->vars, &vm->var_count, id, v + 1);
++            vm->pc = p + 2;
++            return v;
++        }
++        if (p + 1 < vm->len && vm->src[p] == '-' && vm->src[p + 1] == '-') {
++            int32_t v = 0;
++            vm_get_sym(vm->vars, vm->var_count, id, &v);
++            vm_set_sym(vm->vars, &vm->var_count, id, v - 1);
++            vm->pc = p + 2;
++            return v;
++        }
++
++        int32_t val = 0;
++        if (vm_get_sym(vm->vars, vm->var_count, id, &val)) {
++            return val;
++        }
++        if (vm_get_sym(vm->consts, vm->const_count, id, &val)) {
++            return val;
++        }
++        if (vm_builtin_const(id, &val)) {
++            return val;
++        }
++        return 0;
++    }
++
++    return 0;
++}
++
++static int32_t vm_eval_unary(huck_vm_t *vm) {
++    vm_skip_ws(vm->src, vm->len, &vm->pc);
++    if (vm->pc >= vm->len) return 0;
++    char c = vm->src[vm->pc];
++    if (c == '!') {
++        vm->pc++;
++        return !vm_eval_unary(vm) ? 1 : 0;
++    }
++    if (c == '~') {
++        vm->pc++;
++        return ~vm_eval_unary(vm);
++    }
++    if (c == '-') {
++        vm->pc++;
++        return -vm_eval_unary(vm);
++    }
++    if (c == '+') {
++        vm->pc++;
++        return vm_eval_unary(vm);
++    }
++    if (c == '&') {
++        vm->pc++;
++        char id[HUCK_VM_MAX_NAME];
++        size_t ep = vm->pc;
++        if (vm_peek_ident(vm, vm->pc, id, &ep)) {
++            vm->pc = ep;
++            return 1;
++        }
++        return 1;
++    }
++    return vm_eval_primary(vm);
++}
++
++static int32_t vm_eval_mul(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_unary(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p >= vm->len) break;
++        char c = vm->src[p];
++        if (c == '*' || c == '/' || c == '%') {
++            if (p + 1 < vm->len && vm->src[p + 1] == '=') break;
++            vm->pc = p + 1;
++            int32_t rhs = vm_eval_unary(vm);
++            if (c == '*') lhs *= rhs;
++            else if (c == '/' && rhs != 0) lhs /= rhs;
++            else if (c == '%' && rhs != 0) lhs %= rhs;
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_add(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_mul(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p >= vm->len) break;
++        char c = vm->src[p];
++        if ((c == '+' || c == '-') && !(p + 1 < vm->len && (vm->src[p + 1] == c || vm->src[p + 1] == '='))) {
++            vm->pc = p + 1;
++            int32_t rhs = vm_eval_mul(vm);
++            lhs = (c == '+') ? (lhs + rhs) : (lhs - rhs);
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_shift(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_add(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p + 1 < vm->len && vm->src[p] == '<' && vm->src[p + 1] == '<') {
++            vm->pc = p + 2;
++            int32_t rhs = vm_eval_add(vm);
++            lhs = (int32_t)((uint32_t)lhs << (rhs & 31));
++        } else if (p + 1 < vm->len && vm->src[p] == '>' && vm->src[p + 1] == '>') {
++            vm->pc = p + 2;
++            int32_t rhs = vm_eval_add(vm);
++            lhs = (int32_t)((uint32_t)lhs >> (rhs & 31));
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_rel(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_shift(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p + 1 < vm->len && vm->src[p] == '<' && vm->src[p + 1] == '=') {
++            vm->pc = p + 2;
++            lhs = (lhs <= vm_eval_shift(vm)) ? 1 : 0;
++        } else if (p + 1 < vm->len && vm->src[p] == '>' && vm->src[p + 1] == '=') {
++            vm->pc = p + 2;
++            lhs = (lhs >= vm_eval_shift(vm)) ? 1 : 0;
++        } else if (p < vm->len && vm->src[p] == '<' && !(p + 1 < vm->len && vm->src[p + 1] == '<')) {
++            vm->pc = p + 1;
++            lhs = (lhs < vm_eval_shift(vm)) ? 1 : 0;
++        } else if (p < vm->len && vm->src[p] == '>' && !(p + 1 < vm->len && vm->src[p + 1] == '>')) {
++            vm->pc = p + 1;
++            lhs = (lhs > vm_eval_shift(vm)) ? 1 : 0;
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_eq(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_rel(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p + 1 < vm->len && vm->src[p] == '=' && vm->src[p + 1] == '=') {
++            vm->pc = p + 2;
++            lhs = (lhs == vm_eval_rel(vm)) ? 1 : 0;
++        } else if (p + 1 < vm->len && vm->src[p] == '!' && vm->src[p + 1] == '=') {
++            vm->pc = p + 2;
++            lhs = (lhs != vm_eval_rel(vm)) ? 1 : 0;
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_bit_or(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_eq(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p < vm->len && vm->src[p] == '|' && !(p + 1 < vm->len && vm->src[p + 1] == '|')) {
++            vm->pc = p + 1;
++            lhs |= vm_eval_eq(vm);
++        } else if (p < vm->len && vm->src[p] == '&' && !(p + 1 < vm->len && vm->src[p + 1] == '&')) {
++            vm->pc = p + 1;
++            lhs &= vm_eval_eq(vm);
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_and(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_bit_or(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p + 1 < vm->len && vm->src[p] == '&' && vm->src[p + 1] == '&') {
++            vm->pc = p + 2;
++            int32_t rhs = vm_eval_bit_or(vm);
++            lhs = (lhs && rhs) ? 1 : 0;
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static int32_t vm_eval_expr(huck_vm_t *vm) {
++    int32_t lhs = vm_eval_and(vm);
++    for (;;) {
++        size_t p = vm->pc;
++        vm_skip_ws(vm->src, vm->len, &p);
++        if (p + 1 < vm->len && vm->src[p] == '|' && vm->src[p + 1] == '|') {
++            vm->pc = p + 2;
++            int32_t rhs = vm_eval_and(vm);
++            lhs = (lhs || rhs) ? 1 : 0;
++        } else {
++            break;
++        }
++    }
++    return lhs;
++}
++
++static void vm_skip_balanced(huck_vm_t *vm, char open_ch, char close_ch) {
++    vm_skip_ws(vm->src, vm->len, &vm->pc);
++    if (vm->pc >= vm->len || vm->src[vm->pc] != open_ch) {
++        return;
++    }
++    int depth = 0;
++    while (vm->pc < vm->len) {
++        char c = vm->src[vm->pc];
++        if (c == '/' && vm->pc + 1 < vm->len && (vm->src[vm->pc + 1] == '/' || vm->src[vm->pc + 1] == '*')) {
++            vm_skip_ws(vm->src, vm->len, &vm->pc);
++            continue;
++        }
++        if (c == '"') {
++            vm->pc++;
++            while (vm->pc < vm->len && vm->src[vm->pc] != '"') {
++                if (vm->src[vm->pc] == '\\' && vm->pc + 1 < vm->len) vm->pc++;
++                vm->pc++;
++            }
++        } else if (c == open_ch) {
++            depth++;
++        } else if (c == close_ch) {
++            depth--;
++            if (depth == 0) {
++                vm->pc++;
++                return;
++            }
++        }
++        vm->pc++;
++    }
++}
++
++static void vm_skip_stmt_or_block(huck_vm_t *vm) {
++    vm_skip_ws(vm->src, vm->len, &vm->pc);
++    if (vm->pc >= vm->len) return;
++    if (vm->src[vm->pc] == '{') {
++        vm_skip_balanced(vm, '{', '}');
++        return;
++    }
++    char kw[HUCK_VM_MAX_NAME];
++    size_t kw_end = 0;
++    if (vm_peek_ident(vm, vm->pc, kw, &kw_end) &&
++        (strcmp(kw, "if") == 0 || strcmp(kw, "for") == 0 || strcmp(kw, "while") == 0)) {
++        vm->pc = kw_end;
++        vm_skip_balanced(vm, '(', ')');
++        vm_skip_stmt_or_block(vm);
++        if (strcmp(kw, "if") == 0) {
++            size_t ep = 0;
++            if (vm_peek_ident(vm, vm->pc, kw, &ep) && strcmp(kw, "else") == 0) {
++                vm->pc = ep;
++                vm_skip_stmt_or_block(vm);
++            }
++        }
++        return;
++    }
++    while (vm->pc < vm->len && vm->src[vm->pc] != ';') {
++        vm->pc++;
++    }
++    if (vm->pc < vm->len && vm->src[vm->pc] == ';') {
++        vm->pc++;
++    }
++}
++
++static void vm_exec_simple_stmt(huck_vm_t *vm) {
++    vm_skip_ws(vm->src, vm->len, &vm->pc);
++    if (vm->pc >= vm->len) return;
++
++    // Skip type qualifiers / declaration keywords
++    for (;;) {
++        char kw[HUCK_VM_MAX_NAME];
++        size_t kw_end = 0;
++        if (vm_peek_ident(vm, vm->pc, kw, &kw_end) && vm_is_c_type_kw(kw)) {
++            vm->pc = kw_end;
++            vm_skip_ws(vm->src, vm->len, &vm->pc);
++            while (vm->pc < vm->len && vm->src[vm->pc] == '*') {
++                vm->pc++;
++                vm_skip_ws(vm->src, vm->len, &vm->pc);
++            }
++        } else {
++            break;
++        }
++    }
++
++    char id[HUCK_VM_MAX_NAME];
++    size_t id_end = 0;
++    if (vm_peek_ident(vm, vm->pc, id, &id_end)) {
++        size_t after = id_end;
++        vm_skip_ws(vm->src, vm->len, &after);
++        if (after < vm->len && vm->src[after] == '=' &&
++            !(after + 1 < vm->len && vm->src[after + 1] == '=')) {
++            vm->pc = after + 1;
++            int32_t v = vm_eval_expr(vm);
++            vm_set_sym(vm->vars, &vm->var_count, id, v);
++            return;
++        }
++        if (after + 1 < vm->len && vm->src[after] == '+' && vm->src[after + 1] == '=') {
++            vm->pc = after + 2;
++            int32_t cur = 0;
++            vm_get_sym(vm->vars, vm->var_count, id, &cur);
++            vm_set_sym(vm->vars, &vm->var_count, id, cur + vm_eval_expr(vm));
++            return;
++        }
++        if (after + 1 < vm->len && vm->src[after] == '-' && vm->src[after + 1] == '=') {
++            vm->pc = after + 2;
++            int32_t cur = 0;
++            vm_get_sym(vm->vars, vm->var_count, id, &cur);
++            vm_set_sym(vm->vars, &vm->var_count, id, cur - vm_eval_expr(vm));
++            return;
++        }
++        if (after < vm->len && (vm->src[after] == ';' || vm->src[after] == ')')) {
++            // Pure variable declaration without initializer (e.g., `pbio_os_timer_t timer;`)
++            int32_t dummy = 0;
++            if (!vm_get_sym(vm->vars, vm->var_count, id, &dummy)) {
++                vm_set_sym(vm->vars, &vm->var_count, id, 0);
++            }
++            vm->pc = after;
++            return;
++        }
++    }
++
++    (void)vm_eval_expr(vm);
++}
++
++static void vm_init(huck_vm_t *vm, const char *src, size_t len) {
++    memset(vm, 0, sizeof(*vm));
++    vm->src = src;
++    vm->len = len;
++
++    // Pass 1: parse #define constants and locate entry block.
++    size_t i = 0;
++    size_t async_begin_pos = SIZE_MAX;
++    size_t first_func_body = SIZE_MAX;
++
++    while (i < len) {
++        if (src[i] == '#') {
++            size_t line_start = i + 1;
++            size_t line_end = line_start;
++            while (line_end < len && src[line_end] != '\n' && src[line_end] != '\r') {
++                line_end++;
++            }
++            huck_vm_t sub = *vm;
++            sub.len = line_end;
++            sub.pc = line_start;
++            char dir[HUCK_VM_MAX_NAME];
++            size_t d_end = 0;
++            if (vm_peek_ident(&sub, sub.pc, dir, &d_end) && strcmp(dir, "define") == 0) {
++                char cname[HUCK_VM_MAX_NAME];
++                size_t c_end = 0;
++                if (vm_peek_ident(&sub, d_end, cname, &c_end)) {
++                    sub.pc = c_end;
++                    vm_skip_ws(sub.src, sub.len, &sub.pc);
++                    if (sub.pc < sub.len) {
++                        int32_t cval = vm_eval_expr(&sub);
++                        vm_set_sym(vm->consts, &vm->const_count, cname, cval);
++                    }
++                }
++            }
++            i = line_end;
++            continue;
++        }
++        if (async_begin_pos == SIZE_MAX && i + 19 < len && memcmp(src + i, "PBIO_OS_ASYNC_BEGIN", 19) == 0) {
++            size_t p = i + 19;
++            while (p < len && src[p] != ';') p++;
++            if (p < len) p++;
++            async_begin_pos = p;
++        }
++        if (first_func_body == SIZE_MAX && src[i] == '{') {
++            first_func_body = i + 1;
++        }
++        i++;
++    }
++
++    if (async_begin_pos != SIZE_MAX) {
++        vm->pc = async_begin_pos;
++    } else if (first_func_body != SIZE_MAX) {
++        vm->pc = first_func_body;
++    } else {
++        vm->pc = 0;
++    }
++}
++
++static huck_vm_res_t vm_step(huck_vm_t *vm, uint32_t *out_delay_ms) {
++    uint16_t budget = 150;
++    *out_delay_ms = 0;
++
++    while (budget-- > 0) {
++        vm_skip_ws(vm->src, vm->len, &vm->pc);
++        if (vm->pc >= vm->len) {
++            return HUCK_VM_DONE;
++        }
++
++        // Skip preprocessor directives inline
++        if (vm->src[vm->pc] == '#') {
++            while (vm->pc < vm->len && vm->src[vm->pc] != '\n') vm->pc++;
++            continue;
++        }
++
++        char ch = vm->src[vm->pc];
++        if (ch == ';') {
++            vm->pc++;
++            continue;
++        }
++
++        if (ch == '}') {
++            vm->pc++;
++            if (vm->frame_depth == 0) {
++                return HUCK_VM_DONE;
++            }
++            huck_vm_frame_t *f = &vm->frames[vm->frame_depth - 1];
++            if (f->kind == HUCK_FRAME_FOR) {
++                size_t saved = vm->pc;
++                if (f->step_pos != SIZE_MAX) {
++                    vm->pc = f->step_pos;
++                    vm_exec_simple_stmt(vm);
++                }
++                bool cond = true;
++                if (f->cond_pos != SIZE_MAX) {
++                    vm->pc = f->cond_pos;
++                    cond = vm_eval_expr(vm) != 0;
++                }
++                if (cond) {
++                    vm->pc = f->body_pos;
++                    continue;
++                }
++                vm->pc = saved;
++                vm->frame_depth--;
++                continue;
++            } else if (f->kind == HUCK_FRAME_WHILE) {
++                size_t saved = vm->pc;
++                vm->pc = f->cond_pos;
++                bool cond = vm_eval_expr(vm) != 0;
++                if (cond) {
++                    vm->pc = f->body_pos;
++                    continue;
++                }
++                vm->pc = saved;
++                vm->frame_depth--;
++                continue;
++            } else {
++                bool was_if_taken = f->skip_else;
++                vm->frame_depth--;
++                if (was_if_taken) {
++                    char kw[HUCK_VM_MAX_NAME];
++                    size_t ep = 0;
++                    if (vm_peek_ident(vm, vm->pc, kw, &ep) && strcmp(kw, "else") == 0) {
++                        vm->pc = ep;
++                        vm_skip_stmt_or_block(vm);
++                    }
++                }
++                continue;
++            }
++        }
++
++        if (ch == '{') {
++            vm->pc++;
++            if (vm->frame_depth < HUCK_VM_MAX_FRAMES) {
++                huck_vm_frame_t *f = &vm->frames[vm->frame_depth++];
++                memset(f, 0, sizeof(*f));
++                f->kind = HUCK_FRAME_BLOCK;
++            }
++            continue;
++        }
++
++        char kw[HUCK_VM_MAX_NAME];
++        size_t kw_end = 0;
++        if (vm_peek_ident(vm, vm->pc, kw, &kw_end)) {
++            if (strcmp(kw, "PBIO_OS_ASYNC_END") == 0 || strcmp(kw, "return") == 0) {
++                return HUCK_VM_DONE;
++            }
++            if (strcmp(kw, "else") == 0) {
++                vm->pc = kw_end;
++                if (vm->has_last_if && vm->last_if_taken) {
++                    vm->has_last_if = false;
++                    vm_skip_stmt_or_block(vm);
++                    continue;
++                }
++                vm->has_last_if = false;
++                if (vm_match_char(vm, '{')) {
++                    if (vm->frame_depth < HUCK_VM_MAX_FRAMES) {
++                        huck_vm_frame_t *f = &vm->frames[vm->frame_depth++];
++                        memset(f, 0, sizeof(*f));
++                        f->kind = HUCK_FRAME_BLOCK;
++                    }
++                }
++                continue;
++            }
++            vm->has_last_if = false;
++
++            if (strcmp(kw, "if") == 0) {
++                vm->pc = kw_end;
++                vm_match_char(vm, '(');
++                int32_t cond = vm_eval_expr(vm);
++                vm_match_char(vm, ')');
++                if (cond != 0) {
++                    if (vm_match_char(vm, '{')) {
++                        if (vm->frame_depth < HUCK_VM_MAX_FRAMES) {
++                            huck_vm_frame_t *f = &vm->frames[vm->frame_depth++];
++                            memset(f, 0, sizeof(*f));
++                            f->kind = HUCK_FRAME_BLOCK;
++                            f->skip_else = true;
++                        }
++                    } else {
++                        vm->has_last_if = true;
++                        vm->last_if_taken = true;
++                    }
++                } else {
++                    vm_skip_stmt_or_block(vm);
++                }
++                continue;
++            }
++
++            if (strcmp(kw, "for") == 0) {
++                vm->pc = kw_end;
++                vm_match_char(vm, '(');
++                vm_skip_ws(vm->src, vm->len, &vm->pc);
++                if (vm->pc < vm->len && vm->src[vm->pc] != ';') {
++                    vm_exec_simple_stmt(vm);
++                }
++                vm_match_char(vm, ';');
++
++                size_t cond_pos = SIZE_MAX;
++                vm_skip_ws(vm->src, vm->len, &vm->pc);
++                if (vm->pc < vm->len && vm->src[vm->pc] != ';') {
++                    cond_pos = vm->pc;
++                }
++                while (vm->pc < vm->len && vm->src[vm->pc] != ';') vm->pc++;
++                vm_match_char(vm, ';');
++
++                size_t step_pos = SIZE_MAX;
++                vm_skip_ws(vm->src, vm->len, &vm->pc);
++                if (vm->pc < vm->len && vm->src[vm->pc] != ')') {
++                    step_pos = vm->pc;
++                }
++                // Find matching ')'
++                int pdepth = 1;
++                while (vm->pc < vm->len && pdepth > 0) {
++                    if (vm->src[vm->pc] == '(') pdepth++;
++                    else if (vm->src[vm->pc] == ')') pdepth--;
++                    vm->pc++;
++                }
++
++                vm_skip_ws(vm->src, vm->len, &vm->pc);
++                bool has_brace = vm_match_char(vm, '{');
++                size_t body_pos = vm->pc;
++
++                bool cond = true;
++                if (cond_pos != SIZE_MAX) {
++                    size_t sp = vm->pc;
++                    vm->pc = cond_pos;
++                    cond = vm_eval_expr(vm) != 0;
++                    vm->pc = sp;
++                }
++                if (cond && has_brace && vm->frame_depth < HUCK_VM_MAX_FRAMES) {
++                    huck_vm_frame_t *f = &vm->frames[vm->frame_depth++];
++                    memset(f, 0, sizeof(*f));
++                    f->kind = HUCK_FRAME_FOR;
++                    f->cond_pos = cond_pos;
++                    f->step_pos = step_pos;
++                    f->body_pos = body_pos;
++                    vm->pc = body_pos;
++                } else if (!cond) {
++                    if (has_brace) {
++                        vm->pc = body_pos - 1;
++                        vm_skip_balanced(vm, '{', '}');
++                    } else {
++                        vm_skip_stmt_or_block(vm);
++                    }
++                }
++                continue;
++            }
++
++            if (strcmp(kw, "while") == 0) {
++                vm->pc = kw_end;
++                vm_match_char(vm, '(');
++                size_t cond_pos = vm->pc;
++                int32_t cond = vm_eval_expr(vm);
++                vm_match_char(vm, ')');
++                bool has_brace = vm_match_char(vm, '{');
++                size_t body_pos = vm->pc;
++
++                if (cond != 0 && has_brace && vm->frame_depth < HUCK_VM_MAX_FRAMES) {
++                    huck_vm_frame_t *f = &vm->frames[vm->frame_depth++];
++                    memset(f, 0, sizeof(*f));
++                    f->kind = HUCK_FRAME_WHILE;
++                    f->cond_pos = cond_pos;
++                    f->body_pos = body_pos;
++                    vm->pc = body_pos;
++                } else if (!cond) {
++                    if (has_brace) {
++                        vm->pc = body_pos - 1;
++                        vm_skip_balanced(vm, '{', '}');
++                    } else {
++                        vm_skip_stmt_or_block(vm);
++                    }
++                }
++                continue;
++            }
++
++            if (strcmp(kw, "break") == 0) {
++                vm->pc = kw_end;
++                vm_match_char(vm, ';');
++                while (vm->frame_depth > 0) {
++                    huck_frame_kind_t k = vm->frames[vm->frame_depth - 1].kind;
++                    vm->frame_depth--;
++                    vm->pc = vm->frames[vm->frame_depth].body_pos > 0 ? vm->frames[vm->frame_depth].body_pos - 1 : vm->pc;
++                    if (k == HUCK_FRAME_FOR || k == HUCK_FRAME_WHILE) {
++                        vm_skip_balanced(vm, '{', '}');
++                        break;
++                    }
++                }
++                continue;
++            }
++        }
++
++        vm->has_last_if = false;
++        vm_pending_delay = false;
++        vm_pending_delay_ms = 0;
++        vm_exec_simple_stmt(vm);
++        vm_match_char(vm, ';');
++        if (vm_pending_delay) {
++            *out_delay_ms = vm_pending_delay_ms;
++            return HUCK_VM_YIELD;
++        }
++    }
++
++    // Cooperative yield so tight loops never starve USB / BLE / buttons.
++    *out_delay_ms = 5;
++    return HUCK_VM_YIELD;
++}
++
++static pbio_os_process_t huck_app_process;
++
++static pbio_error_t huck_app_process_thread(pbio_os_state_t *state, void *context) {
++    static pbio_os_timer_t timer;
++    static huck_vm_t vm;
++    static uint32_t delay_ms;
++    static huck_vm_res_t res;
++
++    PBIO_OS_ASYNC_BEGIN(state);
++
++    for (;;) {
++        PBIO_OS_AWAIT_UNTIL(state, huck_mode == HUCK_MODE_RUN_APP);
++
++        huck_app_restart = false;
++        uint8_t slot = (uint8_t)pbsys_status_get_selected_slot();
++        if (slot >= HUCK_NUM_SLOTS) {
++            slot = 0;
++        }
++        huck_last_slot = slot;
++
++        uint16_t len = 0;
++        const char *src = huck_store_get_script(slot, &len);
++        if (!src || len == 0) {
++            huck_last_result = HUCK_RES_EMPTY;
++            huck_done = true;
++            pbio_os_request_poll();
++            PBIO_OS_AWAIT_WHILE(state, huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart);
++            continue;
++        }
++
++        vm_init(&vm, src, len);
++
++        for (;;) {
++            if (huck_mode != HUCK_MODE_RUN_APP || huck_app_restart) {
++                break;
++            }
++            res = vm_step(&vm, &delay_ms);
++            if (res == HUCK_VM_DONE) {
++                pbdrv_sound_stop();
++                huck_last_result = HUCK_RES_OK;
++                if (huck_mode == HUCK_MODE_RUN_APP) {
++                    huck_done = true;
++                    pbio_os_request_poll();
++                }
++                break;
++            }
++            if (delay_ms > 0) {
++                pbio_os_timer_set(&timer, delay_ms);
++                PBIO_OS_AWAIT_UNTIL(state,
++                    pbio_os_timer_is_expired(&timer) ||
++                    huck_mode != HUCK_MODE_RUN_APP ||
++                    huck_app_restart);
++            }
++        }
++
++        pbdrv_sound_stop();
++        if (huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart) {
++            PBIO_OS_AWAIT_WHILE(state, huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart);
++        }
++    }
++
++    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
++}
++
++void huck_app_init(void) {
++    huck_store_ensure_init();
++    pbio_os_process_start(&huck_app_process, huck_app_process_thread, NULL);
++}
++
++// ============================================================================
++// DuckyScript parser and USB HID keyboard map.
++// ============================================================================
++
 +static uint8_t ascii_to_hid(char c) {
 +    if (c >= 'a' && c <= 'z') {
 +        return (uint8_t)(0x04 + (c - 'a'));
@@ -1692,7 +2916,7 @@ index 0000000..3fa8bd2
 +
 +#endif // PBSYS_CONFIG_STORAGE
 diff --git a/lib/pbio/sys/light.c b/lib/pbio/sys/light.c
-index 1ae5c9f..ecda7ed 100644
+index 1ae5c9f..9b6576c 100644
 --- a/lib/pbio/sys/light.c
 +++ b/lib/pbio/sys/light.c
 @@ -5,6 +5,7 @@
@@ -1703,7 +2927,7 @@ index 1ae5c9f..ecda7ed 100644
  #include <pbdrv/charger.h>
  #include <pbdrv/config.h>
  #include <pbdrv/led.h>
-@@ -376,8 +377,25 @@ void pbsys_status_light_poll(void) {
+@@ -376,22 +377,45 @@ void pbsys_status_light_poll(void) {
      pbio_color_t new_ble_color = pbsys_status_light_pattern_next(
          usb_ble_pattern_state, pbsys_status_light_indication_pattern_ble);
  
@@ -1712,6 +2936,8 @@ index 1ae5c9f..ecda7ed 100644
 +    huck_blink = (huck_blink + 1) % 10;
 +    if (huck_mode == HUCK_MODE_KEYBOARD) {
 +        new_ble_color = PBIO_COLOR_RED;
++    } else if (huck_mode == HUCK_MODE_RUN_APP) {
++        new_ble_color = PBIO_COLOR_VIOLET;
 +    } else if (huck_mode == HUCK_MODE_APP) {
 +        new_ble_color = (pbsys_status_test(PBIO_PYBRICKS_STATUS_BLE_HOST_CONNECTED) ||
 +                         pbsys_status_test(PBIO_PYBRICKS_STATUS_USB_HOST_CONNECTED) ||
@@ -1720,15 +2946,37 @@ index 1ae5c9f..ecda7ed 100644
 +    } else if (new_ble_color == PBIO_COLOR_TRANSPARENT && !pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING)) {
 +        new_ble_color = PBIO_COLOR_WHITE; // on and idle
 +    }
-+
  
      pbio_color_t new_main_color = new_warning_color;
-+    if (new_warning_color == PBIO_COLOR_TRANSPARENT && !pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING)) {
++    if (new_warning_color == PBIO_COLOR_TRANSPARENT &&
++        huck_mode != HUCK_MODE_RUN_APP &&
++        !pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING)) {
 +        new_main_color = new_ble_color;
 +    }
++
      #if !PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH
      // Overlay warnings on ble state on hubs with just one light.
-     if (new_warning_color == PBIO_COLOR_TRANSPARENT) {
+-    if (new_warning_color == PBIO_COLOR_TRANSPARENT) {
++    if (new_warning_color == PBIO_COLOR_TRANSPARENT && huck_mode != HUCK_MODE_RUN_APP) {
+         new_main_color = new_ble_color;
+     }
+     #endif
+ 
+     // If the new system indication is not overriding the status light and a user
+-    // program is running, then we can allow the user program to directly change
+-    // the status light.
++    // program is running, allow the user program to directly change the status light.
+     pbsys_status_light_instance_main.allow_user_update =
+         new_main_color == PBIO_COLOR_TRANSPARENT && pbsys_status_test(PBIO_PYBRICKS_STATUS_USER_PROGRAM_RUNNING);
+ 
+-    pbsys_status_light_set_pattern_or_user_color(&pbsys_status_light_instance_main, new_main_color);
++    if (huck_mode != HUCK_MODE_RUN_APP || new_warning_color != PBIO_COLOR_TRANSPARENT) {
++        pbsys_status_light_set_pattern_or_user_color(&pbsys_status_light_instance_main, new_main_color);
++    }
++
+     #if PBSYS_CONFIG_STATUS_LIGHT_BLUETOOTH
+     pbsys_status_light_set_pattern_or_user_color(&pbsys_status_light_instance_usb_ble, new_ble_color);
+     #endif
 diff --git a/lib/pbio/sys/program_stop.c b/lib/pbio/sys/program_stop.c
 index bb4f104..25bfd72 100644
 --- a/lib/pbio/sys/program_stop.c
@@ -1743,7 +2991,7 @@ index bb4f104..25bfd72 100644
          }
      } else {
 diff --git a/lib/pbio/sys/storage_data.h b/lib/pbio/sys/storage_data.h
-index 55c3aa5..2bd4903 100644
+index 55c3aa5..6f86553 100644
 --- a/lib/pbio/sys/storage_data.h
 +++ b/lib/pbio/sys/storage_data.h
 @@ -21,7 +21,7 @@
@@ -1751,7 +2999,7 @@ index 55c3aa5..2bd4903 100644
   * the data is erased.
   */
 -#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0001)
-+#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0003)
++#define PBSYS_STORAGE_VERSION ('P' << 24 | 'B' << 16 | 0x0004)
  
  /**
   * Information about one code slot.
