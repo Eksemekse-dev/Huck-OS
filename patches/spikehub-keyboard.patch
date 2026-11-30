@@ -1496,7 +1496,7 @@ new file mode 100644
 index 0000000..1de1fc7
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,2869 @@
+@@ -0,0 +1,2933 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine,
 +// DuckyScript parser, and Mini-C Hub App VM for SPIKE Hub.
@@ -1508,6 +1508,7 @@ index 0000000..1de1fc7
 +#include <pbsys/storage.h>
 +#include <pbdrv/button.h>
 +#include <pbdrv/led.h>
++#include <pbdrv/motor_driver.h>
 +#include <pbdrv/sound.h>
 +#include <pbdrv/usb.h>
 +#include <pbio/color.h>
@@ -1762,6 +1763,50 @@ index 0000000..1de1fc7
 +#endif
 +}
 +
++static void huck_port_set_max(uint8_t port_idx, bool enable) {
++    pbdrv_motor_driver_dev_t *drv = NULL;
++    if (pbdrv_motor_driver_get_dev(port_idx, &drv) != PBIO_SUCCESS || !drv) {
++        return;
++    }
++    if (enable) {
++        pbdrv_motor_driver_set_duty_cycle(drv, 10000);
++    } else {
++        pbdrv_motor_driver_coast(drv);
++    }
++}
++
++static void huck_port_stop_all(void) {
++    for (uint8_t i = 0; i < 6; i++) {
++        huck_port_set_max(i, false);
++    }
++}
++
++static void huck_show_port_digit(uint8_t port_num) {
++#if PBIO_CONFIG_LIGHT_MATRIX
++    static const uint8_t digits[7][5] = {
++        { 0x00, 0x00, 0x00, 0x00, 0x00 },
++        { 0x04, 0x0C, 0x04, 0x04, 0x0E }, // 1
++        { 0x0E, 0x11, 0x06, 0x08, 0x1F }, // 2
++        { 0x1E, 0x01, 0x0E, 0x01, 0x1E }, // 3
++        { 0x12, 0x12, 0x1F, 0x02, 0x02 }, // 4
++        { 0x1F, 0x10, 0x1E, 0x01, 0x1E }, // 5
++        { 0x0F, 0x10, 0x1E, 0x11, 0x0E }, // 6
++    };
++    if (!pbsys_hub_light_matrix || port_num < 1 || port_num > 6) {
++        return;
++    }
++    for (uint8_t r = 0; r < 5; r++) {
++        uint8_t bits = digits[port_num][r];
++        for (uint8_t c = 0; c < 5; c++) {
++            bool on = (bits & (1u << (4 - c))) != 0;
++            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, on ? 100 : 0, true);
++        }
++    }
++#else
++    (void)port_num;
++#endif
++}
++
 +static bool str_contains(const char *hay, size_t hay_len, const char *needle) {
 +    size_t nlen = strlen(needle);
 +    if (nlen == 0 || hay_len < nlen) {
@@ -1853,6 +1898,7 @@ index 0000000..1de1fc7
 +    }
 +    huck_bin_want_hid = false;
 +    huck_bin_stop_flag = true;
++    huck_port_stop_all();
 +    pbdrv_sound_stop();
 +    huck_mode = HUCK_MODE_IDLE;
 +    huck_last_result = HUCK_RES_ABORTED;
@@ -2110,6 +2156,23 @@ index 0000000..1de1fc7
 +    }
 +    if (strcmp(name, "pbdrv_button_get_pressed") == 0) {
 +        return (int32_t)pbdrv_button_get_pressed();
++    }
++    if (strcmp(name, "pbdrv_clock_get_ms") == 0) {
++        return (int32_t)pbdrv_clock_get_ms();
++    }
++    if (strcmp(name, "port_set_max") == 0 && argc >= 2) {
++        if (args[0] >= 0 && args[0] < 6) {
++            huck_port_set_max((uint8_t)args[0], args[1] != 0);
++        }
++        return 0;
++    }
++    if (strcmp(name, "port_stop_all") == 0) {
++        huck_port_stop_all();
++        return 0;
++    }
++    if (strcmp(name, "show_port_digit") == 0 && argc >= 1) {
++        huck_show_port_digit((uint8_t)args[0]);
++        return 0;
 +    }
 +    if (strcmp(name, "PBIO_OS_AWAIT_MS") == 0 && argc >= 3) {
 +        if (is_delay) *is_delay = true;
@@ -2962,6 +3025,7 @@ index 0000000..1de1fc7
 +        }
 +
 +        pbdrv_sound_stop();
++        huck_port_stop_all();
 +        if (huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart) {
 +            PBIO_OS_AWAIT_WHILE(state, huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart);
 +        }
