@@ -1199,6 +1199,11 @@ index 57eac8d..52f0517 100644
     const int num_steps = 30; // 3 seconds total (30 steps * 100ms)
     bool booting = context;
     PBIO_OS_ASYNC_BEGIN(state);
+    // 2-second power-on cooldown
+    {
+        static pbio_os_timer_t cd_timer;
+        PBIO_OS_AWAIT_MS(state, &cd_timer, 2000);
+    }
     for (step = 1; step <= num_steps; step++) {
         uint8_t brightness = booting ? (step * 100 / num_steps) : (100 - (step * 100 / num_steps));
         if (booting && pbsys_hub_light_matrix) {
@@ -1439,34 +1444,18 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
 +        // Center button: short click inspects selected slot and runs it (keyboard on Slot 1,
 +        // or C Hub App / keyboard on Slots 2-5), or exits Disk mode. Hold 2 s for iOS app mode, 5 s to turn off.
          if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
--            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
--            if (err == PBIO_SUCCESS) {
--                DEBUG_PRINT("Start program with button\n");
--                break;
-+            pbio_os_timer_set(&press_timer, 2000);
-+            PBIO_OS_AWAIT_UNTIL(state, !pbdrv_button_get_pressed() || pbio_os_timer_is_expired(&press_timer));
-+            if (pbio_os_timer_is_expired(&press_timer)) {
-+                if (huck_mode == HUCK_MODE_DISK) {
-+                    huck_disk_exit();
-+                }
-+                huck_return_to_app = false;
-+                huck_mode = HUCK_MODE_APP;
-+            } else if (huck_mode == HUCK_MODE_DISK) {
-+                huck_disk_exit();
-+            } else if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
-+                huck_stop();
-+                huck_done = false;
-+                huck_return_to_app = false;
-+                huck_mode = HUCK_MODE_IDLE;
-             } else {
--                DEBUG_PRINT("Requested program not available.\n");
--                // We can run an animation here to indicate that the program is not available.
-+                huck_trigger_slot((uint8_t)pbsys_status_get_selected_slot(), false);
-             }
-+            pbio_os_request_poll();
-+            should_advertise = (huck_mode == HUCK_MODE_APP) && !pbsys_host_is_connected();
-+            PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
-+            continue;
+            if (huck_mode == HUCK_MODE_DISK) {
+                huck_disk_exit();
+            } else if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
+                huck_stop();
+                huck_done = false;
+                huck_return_to_app = false;
+                huck_mode = HUCK_MODE_IDLE;
+            } else {
+                huck_trigger_slot((uint8_t)pbsys_status_get_selected_slot(), false);
+            }
+            pbio_os_request_poll();
+            continue;
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
