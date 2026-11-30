@@ -52,6 +52,8 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         "CTRL SHIFT ESC",
     ]
 
+    @Published var slotBinaries: [Int: Data] = [:]
+
     @Published var slotIcons: [Int: [UInt8]] = [
         0: HuckPresets.defaultIcons[0],
         1: HuckPresets.defaultIcons[1],
@@ -62,6 +64,49 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
 
     var isConnected: Bool {
         connectionState == .ready
+    }
+
+    struct BinInfo {
+        let abiVersion: UInt16
+        let entryOffset: UInt32
+        let gotCount: UInt32
+        let bssSize: UInt32
+        let totalRam: UInt32
+        let fileBytes: Int
+    }
+
+    static func isHuckBinary(_ data: Data) -> Bool {
+        guard data.count >= 32 else { return false }
+        return data[0] == 0x48 && data[1] == 0x42 && data[2] == 0x49 && data[3] == 0x4E // "HBIN"
+    }
+
+    static func parseBinInfo(_ data: Data) -> BinInfo? {
+        guard isHuckBinary(data) else { return nil }
+        func u16(_ off: Int) -> UInt16 {
+            UInt16(data[off]) | (UInt16(data[off + 1]) << 8)
+        }
+        func u32(_ off: Int) -> UInt32 {
+            UInt32(data[off])
+                | (UInt32(data[off + 1]) << 8)
+                | (UInt32(data[off + 2]) << 16)
+                | (UInt32(data[off + 3]) << 24)
+        }
+        return BinInfo(
+            abiVersion: u16(4),
+            entryOffset: u32(8),
+            gotCount: u32(16),
+            bssSize: u32(24),
+            totalRam: u32(28),
+            fileBytes: data.count
+        )
+    }
+
+    func isSlotBin(_ slot: Int) -> Bool {
+        guard slot > 0, slot < 5 else { return false }
+        if let bin = slotBinaries[slot] {
+            return Self.isHuckBinary(bin)
+        }
+        return false
     }
 
     static func isCApp(_ text: String) -> Bool {
@@ -134,12 +179,24 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     func saveSlot(_ slot: Int, script: String, icon: [UInt8]? = nil, completion: (() -> Void)? = nil) {
+        slotBinaries.removeValue(forKey: slot)
+        slots[slot] = script
+        let bytes = Array(script.utf8)
+        saveRawPayload(slot, bytes: bytes, icon: icon, completion: completion)
+    }
+
+    func saveSlotBinary(_ slot: Int, data: Data, icon: [UInt8]? = nil, completion: (() -> Void)? = nil) {
+        guard slot > 0, slot < 5 else { return }
+        slotBinaries[slot] = data
+        slots[slot] = ""
+        saveRawPayload(slot, bytes: Array(data), icon: icon, completion: completion)
+    }
+
+    private func saveRawPayload(_ slot: Int, bytes: [UInt8], icon: [UInt8]? = nil, completion: (() -> Void)? = nil) {
         guard isConnected, let controlChar, let payloadChar, slot >= 0, slot < 5 else { return }
         busy = true
         statusMessage = "Zapisuję Slot \(slot + 1)…"
-        slots[slot] = script
 
-        let bytes = Array(script.utf8)
         let capped = min(bytes.count, maxScriptBytes)
         let total = UInt16(capped)
         let chunkLimit = 180
@@ -185,6 +242,7 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         busy = true
         statusMessage = "Czyszczę Slot \(slot + 1)…"
         slots[slot] = ""
+        slotBinaries.removeValue(forKey: slot)
         slotIcons[slot] = [0x00, 0x00, 0x00, 0x00, 0x00]
 
         enqueueWrite(controlChar, Data([0x05, UInt8(slot)])) { [weak self] in
@@ -225,17 +283,26 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
         }
     }
 
+    func saveAndRunSlotBinary(_ slot: Int, data: Data, icon: [UInt8]? = nil) {
+        saveSlotBinary(slot, data: data, icon: icon) { [weak self] in
+            self?.triggerSlot(slot)
+        }
+    }
+
     func triggerSlot(_ slot: Int) {
         guard isConnected, let controlChar, slot >= 0, slot < 5 else { return }
         busy = true
-        let isApp = isSlotCApp(slot)
-        statusMessage = isApp
-            ? "Uruchamiam aplikację .c (Slot \(slot + 1))…"
-            : "Uruchamiam klawiaturę USB (Slot \(slot + 1))…"
+        let isBin = isSlotBin(slot)
+        let isApp = isBin || isSlotCApp(slot)
+        statusMessage = isBin
+            ? "Uruchamiam aplikację .bin (Slot \(slot + 1))…"
+            : (isApp ? "Uruchamiam aplikację .c (Slot \(slot + 1))…" : "Uruchamiam klawiaturę USB (Slot \(slot + 1))…")
         enqueueWrite(controlChar, Data([0x02, UInt8(slot)])) { [weak self] in
             guard let self else { return }
             self.busy = false
-            if isApp {
+            if isBin {
+                self.statusMessage = "Aplikacja .bin działa na hubie (Slot \(slot + 1))"
+            } else if isApp {
                 self.statusMessage = "Aplikacja .c działa na hubie (Slot \(slot + 1))"
             } else {
                 self.statusMessage = self.usbConnected
@@ -442,8 +509,14 @@ final class HuckHubManager: NSObject, ObservableObject, CBCentralManagerDelegate
             if b[4] > 0 { keyHoldMs = Int(b[4]) }
             slotIcons[slot] = Array(b[5..<10])
         } else if characteristic.uuid == payloadCharUUID, let slotIdx = readingSlot {
-            let text = String(data: data, encoding: .utf8) ?? ""
-            slots[slotIdx] = text
+            if Self.isHuckBinary(data) {
+                slotBinaries[slotIdx] = data
+                slots[slotIdx] = ""
+            } else {
+                slotBinaries.removeValue(forKey: slotIdx)
+                let text = String(data: data, encoding: .utf8) ?? ""
+                slots[slotIdx] = text
+            }
             if let controlChar {
                 peripheral?.readValue(for: controlChar)
             }

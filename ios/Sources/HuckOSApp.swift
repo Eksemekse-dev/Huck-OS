@@ -284,6 +284,9 @@ private struct FlipperView: View {
 
     @State private var activeSlot = 0
     @State private var draftScript = ""
+    @State private var draftBinary: Data? = nil
+    @State private var draftBinaryName = ""
+    @State private var downloadingBinName: String? = nil
     @State private var editorTab = EditorMode.templates
 
     @State private var urlText = "https://google.com"
@@ -305,10 +308,11 @@ private struct FlipperView: View {
 
     enum EditorMode: String, CaseIterable, Identifiable {
         case templates = "Szablony"
+        case binApps = "Aplikacje .bin"
         case url = "Adres URL"
         case command = "Komenda"
         case shortcut = "Skrót klawiszy"
-        case code = "DuckyScript / C"
+        case code = "Kod / Plik"
         var id: String { rawValue }
     }
 
@@ -376,6 +380,10 @@ private struct FlipperView: View {
                             Label("Stały slot: Klawiatura USB HID", systemImage: "keyboard")
                                 .font(.caption)
                                 .foregroundStyle(.blue)
+                        } else if activeSlot > 0, let bin = draftBinary, HuckHubManager.isHuckBinary(bin) {
+                            Label("Skompilowana aplikacja ARM (.bin)", systemImage: "memorychip")
+                                .font(.caption)
+                                .foregroundStyle(.purple)
                         } else if isSlotProgrammed(activeSlot) {
                             let isC = hub.isSlotCApp(activeSlot, draft: draftScript)
                             Label(
@@ -413,6 +421,8 @@ private struct FlipperView: View {
                     case .templates:
                         ForEach(HuckPresets.all) { preset in
                             Button {
+                                draftBinary = nil
+                                draftBinaryName = ""
                                 draftScript = preset.script
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -422,12 +432,52 @@ private struct FlipperView: View {
                             }
                         }
 
+                    case .binApps:
+                        if activeSlot == 0 {
+                            Text("Slot 1 jest zawsze zarezerwowany dla klawiatury USB HID. Wybierz Slot 2–5, aby wgrać skompilowaną aplikację .bin.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Gotowe skompilowane pliki ARM (.bin) z GitHuba — działają natywnie na procesorze huba (F4 i H5):")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            ForEach(HuckPresets.binApps) { item in
+                                Button {
+                                    Task { await downloadBinApp(item) }
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.title).foregroundStyle(.primary)
+                                            Text(item.subtitle).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if downloadingBinName == item.fileName {
+                                            ProgressView()
+                                        } else {
+                                            Image(systemName: "icloud.and.arrow.down")
+                                                .foregroundColor(.purple)
+                                        }
+                                    }
+                                }
+                                .disabled(downloadingBinName != nil)
+                            }
+
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("Wgraj własny plik .bin / .zip z iPhone'a", systemImage: "doc.badge.plus")
+                            }
+                        }
+
                     case .url:
                         TextField("https://...", text: $urlText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         Toggle("Format macOS (Cmd+Space zamiast Win+R)", isOn: $urlTargetMac)
                         Button("Wstaw skrypt otwierania strony") {
+                            draftBinary = nil
+                            draftBinaryName = ""
                             draftScript = HuckPresets.buildURLScript(url: urlText, macOS: urlTargetMac)
                         }
 
@@ -441,6 +491,8 @@ private struct FlipperView: View {
                             }
                         }
                         Button("Wstaw skrypt polecenia") {
+                            draftBinary = nil
+                            draftBinaryName = ""
                             draftScript = HuckPresets.buildCommandScript(command: commandText, target: commandTarget)
                         }
 
@@ -458,6 +510,8 @@ private struct FlipperView: View {
                         }
                         HStack {
                             Button("Zastąp skrypt") {
+                                draftBinary = nil
+                                draftBinaryName = ""
                                 draftScript = HuckPresets.buildShortcutLine(
                                     ctrl: modCtrl, shift: modShift, alt: modAlt, gui: modGui, key: shortcutKey
                                 )
@@ -468,6 +522,8 @@ private struct FlipperView: View {
                                     ctrl: modCtrl, shift: modShift, alt: modAlt, gui: modGui, key: shortcutKey
                                 )
                                 guard !line.isEmpty else { return }
+                                draftBinary = nil
+                                draftBinaryName = ""
                                 draftScript = draftScript.isEmpty ? line : draftScript + "\n" + line
                             }
                         }
@@ -487,54 +543,88 @@ private struct FlipperView: View {
                         Button {
                             showFileImporter = true
                         } label: {
-                            Label("Wgraj z pliku / kodu C / ZIP", systemImage: "doc.badge.plus")
+                            Label("Wgraj plik .bin / .c / .ducky / .zip", systemImage: "doc.badge.plus")
                         }
                     }
                 }
 
-                // Edytor kodu dla danego slotu
+                // Edytor kodu lub podgląd .bin dla danego slotu
                 Section {
-                    TextEditor(text: $draftScript)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 140)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    if activeSlot > 0, let bin = draftBinary, let info = HuckHubManager.parseBinInfo(bin) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Image(systemName: "memorychip.fill")
+                                    .foregroundColor(.purple)
+                                Text(draftBinaryName.isEmpty ? "Skompilowana aplikacja ARM (.bin)" : draftBinaryName)
+                                    .font(.headline)
+                            }
+                            Text("Nagłówek HBIN v\(info.abiVersion) • Rozmiar: \(info.fileBytes) / \(hub.maxScriptBytes) B")
+                                .font(.caption)
+                                .foregroundStyle(info.fileBytes > hub.maxScriptBytes ? .red : .secondary)
+                            Text("Wejście: 0x\(String(info.entryOffset, radix: 16)) • GOT: \(info.gotCount) • RAM: \(info.totalRam) B")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Button("Przełącz na edytor tekstu (odrzuć .bin)", role: .destructive) {
+                                draftBinary = nil
+                                draftBinaryName = ""
+                            }
+                            .font(.caption)
+                            .padding(.top, 4)
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        TextEditor(text: $draftScript)
+                            .font(.system(.footnote, design: .monospaced))
+                            .frame(minHeight: 140)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
 
-                    HStack {
-                        Text(activeSlot > 0 && HuckHubManager.isCApp(draftScript)
-                             ? "Tryb aplikacji .c (LED, matryca 5x5, dźwięk, pętle for/while)"
-                             : "Tryb DuckyScript (GUI, CTRL, ALT, SHIFT, STRING, STRINGLN, DELAY)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        let byteCount = draftScript.utf8.count
-                        Text("\(byteCount)/\(hub.maxScriptBytes) B")
-                            .font(.caption2)
-                            .foregroundStyle(byteCount > hub.maxScriptBytes ? .red : .secondary)
+                        HStack {
+                            Text(activeSlot > 0 && HuckHubManager.isCApp(draftScript)
+                                 ? "Tryb aplikacji .c (LED, matryca 5x5, dźwięk, pętle for/while)"
+                                 : "Tryb DuckyScript (GUI, CTRL, ALT, SHIFT, STRING, STRINGLN, DELAY)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            let byteCount = draftScript.utf8.count
+                            Text("\(byteCount)/\(hub.maxScriptBytes) B")
+                                .font(.caption2)
+                                .foregroundStyle(byteCount > hub.maxScriptBytes ? .red : .secondary)
+                        }
                     }
                 } header: {
-                    Text("Kod aplikacji w slocie \(activeSlot + 1)")
+                    Text("Zawartość slotu \(activeSlot + 1)")
                 }
 
                 // Wysyłanie i zarządzanie
                 Section("Wysyłanie i uruchamianie") {
                     Button {
-                        hub.saveSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
+                        if activeSlot > 0, let bin = draftBinary {
+                            hub.saveSlotBinary(activeSlot, data: bin, icon: hub.slotIcons[activeSlot])
+                        } else {
+                            hub.saveSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
+                        }
                     } label: {
                         Label("Zapisz w slocie \(activeSlot + 1)", systemImage: "square.and.arrow.down")
                     }
-                    .disabled(!hub.isConnected || hub.busy || draftScript.utf8.count > hub.maxScriptBytes)
+                    .disabled(!hub.isConnected || hub.busy || currentPayloadByteCount > hub.maxScriptBytes)
 
                     Button {
-                        hub.saveAndRunSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
+                        if activeSlot > 0, let bin = draftBinary {
+                            hub.saveAndRunSlotBinary(activeSlot, data: bin, icon: hub.slotIcons[activeSlot])
+                        } else {
+                            hub.saveAndRunSlot(activeSlot, script: draftScript, icon: hub.slotIcons[activeSlot])
+                        }
                     } label: {
+                        let isBin = activeSlot > 0 && draftBinary != nil
                         let isApp = activeSlot > 0 && HuckHubManager.isCApp(draftScript)
                         Label(
-                            isApp ? "Zapisz i uruchom aplikację .c" : "Zapisz i uruchom po USB teraz",
+                            isBin ? "Zapisz i uruchom aplikację .bin"
+                                  : (isApp ? "Zapisz i uruchom aplikację .c" : "Zapisz i uruchom po USB teraz"),
                             systemImage: "play.fill"
                         )
                     }
-                    .disabled(!hub.isConnected || hub.busy || draftScript.utf8.count > hub.maxScriptBytes)
+                    .disabled(!hub.isConnected || hub.busy || currentPayloadByteCount > hub.maxScriptBytes)
 
                     if hub.hubMode == 2 || hub.hubMode == 3 {
                         Button("Zatrzymaj aktualne działanie", role: .destructive) {
@@ -556,7 +646,7 @@ private struct FlipperView: View {
                 }
 
                 Section("Obsługa na samym hubie") {
-                    Text("• Lewo / Prawo: zmiana slotu 1–5 (na ekranie 5x5 widać przypisaną ikonę).\n• Środkowy przycisk (klik): sprawdza wybrany slot i odpala go (Slot 1 = klawiatura USB; Sloty 2–5 = zapisana aplikacja .c lub DuckyScript).\n• Przytrzymaj 5 s: trwały zapis do pamięci flash i wyłączenie huba.")
+                    Text("• Lewo / Prawo: zmiana slotu 1–5 (na ekranie 5x5 widać przypisaną ikonę).\n• Środkowy przycisk (klik): sprawdza wybrany slot i odpala go (Slot 1 = klawiatura USB; Sloty 2–5 = skompilowana aplikacja .bin, kod .c lub DuckyScript).\n• Przytrzymaj 5 s: trwały zapis do pamięci flash i wyłączenie huba.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -564,12 +654,12 @@ private struct FlipperView: View {
             .navigationTitle("HuckOS Flipper")
             .fileImporter(
                 isPresented: $showFileImporter,
-                allowedContentTypes: [.plainText, .data, .zip],
+                allowedContentTypes: [.data, .plainText, .zip],
                 allowsMultipleSelection: false
             ) { result in
                 handleFileImport(result)
             }
-            .alert("Błąd importu pliku", isPresented: Binding(
+            .alert("Błąd pliku / pobierania", isPresented: Binding(
                 get: { importErrorMessage != nil },
                 set: { if !$0 { importErrorMessage = nil } }
             )) {
@@ -582,6 +672,8 @@ private struct FlipperView: View {
                 Button("Wyczyść", role: .destructive) {
                     hub.clearSlot(activeSlot) {
                         draftScript = ""
+                        draftBinary = nil
+                        draftBinaryName = ""
                     }
                 }
             } message: {
@@ -601,8 +693,17 @@ private struct FlipperView: View {
         }
     }
 
+    private var currentPayloadByteCount: Int {
+        if activeSlot > 0, let bin = draftBinary {
+            return bin.count
+        }
+        return draftScript.utf8.count
+    }
+
     private func helperButton(_ text: String) -> some View {
         Button(text) {
+            draftBinary = nil
+            draftBinaryName = ""
             if draftScript.isEmpty {
                 draftScript = text
             } else if draftScript.hasSuffix("\n") {
@@ -618,14 +719,46 @@ private struct FlipperView: View {
     private func isSlotProgrammed(_ idx: Int) -> Bool {
         guard idx < hub.slots.count else { return false }
         if idx == activeSlot {
+            if idx > 0 && draftBinary != nil { return true }
             return !draftScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        if idx > 0 && hub.slotBinaries[idx] != nil { return true }
         return !hub.slots[idx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func loadSlot(_ slot: Int) {
-        if slot < hub.slots.count {
+        if slot > 0, let bin = hub.slotBinaries[slot] {
+            draftBinary = bin
+            draftBinaryName = "Zapisana aplikacja .bin (Slot \(slot + 1))"
+            draftScript = ""
+        } else if slot < hub.slots.count {
+            draftBinary = nil
+            draftBinaryName = ""
             draftScript = hub.slots[slot]
+        }
+    }
+
+    private func downloadBinApp(_ item: BinAppCatalogItem) async {
+        guard activeSlot > 0 else { return }
+        downloadingBinName = item.fileName
+        defer { downloadingBinName = nil }
+        do {
+            var req = URLRequest(url: item.downloadURL)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                importErrorMessage = "Nie udało się pobrać \(item.fileName) z GitHuba (zbuduj najpierw wydanie apps-bin)."
+                return
+            }
+            guard HuckHubManager.isHuckBinary(data) else {
+                importErrorMessage = "Pobrany plik nie ma poprawnego nagłówka HBIN."
+                return
+            }
+            draftBinary = data
+            draftBinaryName = item.fileName
+            draftScript = ""
+        } catch {
+            importErrorMessage = "Błąd pobierania: \(error.localizedDescription)"
         }
     }
 
@@ -639,18 +772,37 @@ private struct FlipperView: View {
             return
         }
 
-        if let extracted = ScriptFileImporter.extractScript(from: data, fileName: fileURL.lastPathComponent) {
+        switch ScriptFileImporter.extractPayload(from: data, fileName: fileURL.lastPathComponent) {
+        case .binary(let binData, let entryName):
+            guard activeSlot > 0 else {
+                importErrorMessage = "Pliki .bin można wgrywać tylko na Sloty 2–5 (Slot 1 to stała klawiatura USB)."
+                return
+            }
+            draftBinary = binData
+            draftBinaryName = entryName
+            draftScript = ""
+        case .text(let extracted):
+            draftBinary = nil
+            draftBinaryName = ""
             draftScript = extracted
             editorTab = .code
-        } else {
-            importErrorMessage = "Nie udało się wyodrębnić kodu ze wskazanego pliku"
+        case .none:
+            importErrorMessage = "Nie udało się wyodrębnić poprawnego pliku .bin (HBIN) ani kodu ze wskazanego pliku."
         }
     }
 }
 
-// MARK: - Pomocnik odczytu plików .c / .ducky / .zip (STORE i DEFLATE)
+// MARK: - Pomocnik odczytu plików .bin / .c / .ducky / .zip (STORE i DEFLATE)
 enum ScriptFileImporter {
-    static func extractScript(from data: Data, fileName: String) -> String? {
+    enum ExtractedPayload {
+        case binary(Data, String)
+        case text(String)
+    }
+
+    static func extractPayload(from data: Data, fileName: String) -> ExtractedPayload? {
+        if HuckHubManager.isHuckBinary(data) {
+            return .binary(data, fileName)
+        }
         if data.count > 30 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04 {
             var offset = 0
             var fallbackText: String? = nil
@@ -704,12 +856,17 @@ enum ScriptFileImporter {
                         }
                     }
 
-                    if let extractedData, let text = String(data: extractedData, encoding: .utf8) {
-                        if entryName.hasSuffix(".c") || entryName.hasSuffix(".h") || entryName.hasSuffix(".ducky") {
-                            return text
+                    if let extractedData {
+                        if HuckHubManager.isHuckBinary(extractedData) {
+                            return .binary(extractedData, entryName.isEmpty ? fileName : entryName)
                         }
-                        if fallbackText == nil && !entryName.hasPrefix("__MACOSX") {
-                            fallbackText = text
+                        if let text = String(data: extractedData, encoding: .utf8) {
+                            if entryName.hasSuffix(".c") || entryName.hasSuffix(".h") || entryName.hasSuffix(".ducky") {
+                                return .text(text)
+                            }
+                            if fallbackText == nil && !entryName.hasPrefix("__MACOSX") {
+                                fallbackText = text
+                            }
                         }
                     }
                 }
@@ -717,13 +874,16 @@ enum ScriptFileImporter {
             }
 
             if let fallbackText {
-                return fallbackText
+                return .text(fallbackText)
             }
         }
 
-        return String(data: data, encoding: .utf8)
+        if let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .ascii)
-            ?? String(data: data, encoding: .isoLatin1)
+            ?? String(data: data, encoding: .isoLatin1) {
+            return .text(text)
+        }
+        return nil
     }
 }
 

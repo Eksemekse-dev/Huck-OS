@@ -625,7 +625,7 @@ index 0000000..00ac0cc
 +
 +#endif // __USBD_HID_KEYBOARD_H
 diff --git a/lib/pbio/drv/usb/usb_stm32.c b/lib/pbio/drv/usb/usb_stm32.c
-index 2769e6b..e3649e3 100644
+index 2769e6b..4a6896c 100644
 --- a/lib/pbio/drv/usb/usb_stm32.c
 +++ b/lib/pbio/drv/usb/usb_stm32.c
 @@ -14,6 +14,8 @@
@@ -666,7 +666,7 @@ index 2769e6b..e3649e3 100644
  
  bool pbdrv_usb_is_ready(void) {
 -    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE;
-+    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE && huck_mode != HUCK_MODE_KEYBOARD;
++    return vbus_active && pbdrv_usb_bcd != PBDRV_USB_BCD_NONE && huck_mode != HUCK_MODE_KEYBOARD && !huck_bin_want_hid;
 +}
 +
 +bool huck_usb_is_vbus_active(void) {
@@ -684,7 +684,7 @@ index 2769e6b..e3649e3 100644
      pbio_os_request_poll();
  }
  
-@@ -348,6 +365,144 @@ uint32_t pbdrv_usb_rx_read(uint8_t *data, uint32_t size) {
+@@ -348,6 +365,168 @@ uint32_t pbdrv_usb_rx_read(uint8_t *data, uint32_t size) {
      return count;
  }
  
@@ -705,18 +705,18 @@ index 2769e6b..e3649e3 100644
 +
 +    for (;;) {
 +        PBIO_OS_AWAIT_UNTIL(state,
-+            (huck_usb_is_hid != (huck_mode == HUCK_MODE_KEYBOARD)) ||
-+            (huck_usb_is_hid && !huck_usb_typed && vbus_active &&
++            (huck_usb_is_hid != ((huck_mode == HUCK_MODE_KEYBOARD) || (huck_mode == HUCK_MODE_RUN_APP && huck_bin_want_hid))) ||
++            (huck_mode == HUCK_MODE_KEYBOARD && huck_usb_is_hid && !huck_usb_typed && vbus_active &&
 +             pbdrv_usb_bcd != PBDRV_USB_BCD_NONE && USBD_HID_Keyboard_IsReady(&husbd)));
 +
-+        // Switch USB device profile when keyboard mode is entered or left.
-+        want_hid = (huck_mode == HUCK_MODE_KEYBOARD);
++        // Switch USB device profile when keyboard mode (or .bin HID app) is entered or left.
++        want_hid = (huck_mode == HUCK_MODE_KEYBOARD) || (huck_mode == HUCK_MODE_RUN_APP && huck_bin_want_hid);
 +        if (huck_usb_is_hid != want_hid) {
 +            USBD_Stop(&husbd);
 +            USBD_DeInit(&husbd);
 +            PBIO_OS_AWAIT_MS(state, &timer, 150);
 +
-+            want_hid = (huck_mode == HUCK_MODE_KEYBOARD);
++            want_hid = (huck_mode == HUCK_MODE_KEYBOARD) || (huck_mode == HUCK_MODE_RUN_APP && huck_bin_want_hid);
 +            if (want_hid) {
 +                USBD_Init(&husbd, &USBD_Huck_Desc, 0);
 +                USBD_RegisterClass(&husbd, &USBD_Huck_HID_ClassDriver);
@@ -729,6 +729,13 @@ index 2769e6b..e3649e3 100644
 +            }
 +            USBD_Start(&husbd);
 +            huck_usb_is_hid = want_hid;
++            continue;
++        }
++
++        if (huck_mode != HUCK_MODE_KEYBOARD) {
++            PBIO_OS_AWAIT_UNTIL(state,
++                (huck_usb_is_hid != ((huck_mode == HUCK_MODE_KEYBOARD) || (huck_mode == HUCK_MODE_RUN_APP && huck_bin_want_hid))) ||
++                (huck_mode == HUCK_MODE_KEYBOARD));
 +            continue;
 +        }
 +
@@ -824,12 +831,29 @@ index 2769e6b..e3649e3 100644
 +
 +    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
 +}
++
++bool huck_usb_hid_is_ready_for_app(void) {
++    return huck_usb_is_hid && vbus_active &&
++           pbdrv_usb_bcd != PBDRV_USB_BCD_NONE &&
++           USBD_HID_Keyboard_IsReady(&husbd);
++}
++
++bool huck_usb_hid_is_busy_for_app(void) {
++    return USBD_HID_Keyboard_IsBusy(&husbd);
++}
++
++bool huck_usb_hid_send_for_app(const uint8_t report[8]) {
++    if (!huck_usb_hid_is_ready_for_app()) {
++        return false;
++    }
++    return USBD_HID_Keyboard_SendReport(&husbd, (uint8_t *)report, 8) == 0;
++}
 +#endif // !PBDRV_CONFIG_USB_CHARGE_ONLY
 +
  void pbdrv_usb_init(void) {
      // Link the driver data structures
      husbd.pData = &hpcd;
-@@ -356,15 +511,21 @@ void pbdrv_usb_init(void) {
+@@ -356,15 +535,21 @@ void pbdrv_usb_init(void) {
      #if PBDRV_CONFIG_USB_CHARGE_ONLY
      USBD_Init(&husbd, NULL, 0);
      #else
@@ -853,10 +877,10 @@ index 2769e6b..e3649e3 100644
  }
 diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
 new file mode 100644
-index 0000000..eb279f3
+index 0000000..ee2174b
 --- /dev/null
 +++ b/lib/pbio/include/huck.h
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,143 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: USB HID keyboard, Flipper DuckyScript engine & C App VM for SPIKE Hub.
 +#ifndef HUCK_H
@@ -872,6 +896,49 @@ index 0000000..eb279f3
 +#define HUCK_MAGIC              0x4B435548u // "HUCK"
 +#define HUCK_DEFAULT_CHAR_DELAY 12
 +#define HUCK_DEFAULT_HOLD_MS    4
++
++#define HUCK_BIN_MAGIC       0x4E494248u // "HBIN"
++#define HUCK_BIN_ABI_VERSION 1u
++#define HUCK_BIN_RAM_SIZE    8192u
++
++#define HUCK_BTN_LEFT        (1u << 0)
++#define HUCK_BTN_CENTER      (1u << 1)
++#define HUCK_BTN_RIGHT       (1u << 2)
++#define HUCK_BTN_BT          (1u << 3)
++
++typedef struct {
++    uint32_t magic;
++    uint16_t abi_version;
++    uint16_t flags;
++    uint32_t entry_off;
++    uint32_t got_off;
++    uint32_t got_count;
++    uint32_t bss_off;
++    uint32_t bss_size;
++    uint32_t total_size;
++} huck_bin_hdr_t;
++
++typedef struct {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    void (*delay_ms)(uint32_t ms);
++    uint32_t (*millis)(void);
++    void (*yield)(void);
++    bool (*should_stop)(void);
++    void (*led_set_hsv)(uint16_t h, uint8_t s, uint8_t v);
++    void (*led_off)(void);
++    void (*matrix_clear)(void);
++    void (*matrix_set_pixel)(uint8_t row, uint8_t col, uint8_t brightness);
++    void (*matrix_show_bitmap)(const uint8_t rows[5], uint8_t brightness);
++    void (*beep)(uint16_t freq_hz, uint16_t duration_ms);
++    void (*sound_stop)(void);
++    uint32_t (*buttons_get)(void);
++    bool (*usb_is_connected)(void);
++    bool (*usb_hid_begin)(void);
++    void (*usb_hid_key)(uint8_t mod, uint8_t keycode, uint16_t hold_ms);
++    void (*usb_hid_type)(const char *text, uint16_t char_delay_ms);
++    void (*usb_hid_end)(void);
++} huck_app_api_t;
 +
 +typedef enum {
 +    HUCK_MODE_IDLE = 0,     // Waiting (white light), Pybricks USB, Bluetooth quiet.
@@ -929,6 +996,7 @@ index 0000000..eb279f3
 +extern volatile uint8_t huck_io_slot;
 +extern volatile uint8_t huck_last_result;
 +extern volatile uint8_t huck_last_slot;
++extern volatile bool huck_bin_want_hid;
 +
 +void huck_app_init(void);
 +void huck_store_ensure_init(void);
@@ -942,7 +1010,11 @@ index 0000000..eb279f3
 +uint8_t huck_store_get_char_delay(void);
 +uint8_t huck_store_get_key_hold(void);
 +void huck_display_slot_icon(uint8_t slot, uint8_t brightness);
++bool huck_slot_is_bin(uint8_t slot);
 +bool huck_slot_is_app(uint8_t slot);
++bool huck_usb_hid_is_ready_for_app(void);
++bool huck_usb_hid_is_busy_for_app(void);
++bool huck_usb_hid_send_for_app(const uint8_t report[8]);
 +
 +void huck_trigger_slot(uint8_t slot, bool return_to_app);
 +void huck_stop(void);
@@ -1199,10 +1271,10 @@ index 57eac8d..cbdeb13 100644
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
 diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
 new file mode 100644
-index 0000000..588eab7
+index 0000000..23f6190
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,1712 @@
+@@ -0,0 +1,2087 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine,
 +// DuckyScript parser, and Mini-C Hub App VM for SPIKE Hub.
@@ -1218,8 +1290,10 @@ index 0000000..588eab7
 +#include <pbio/color.h>
 +#include <pbio/light_matrix.h>
 +#include <pbio/os.h>
++#include <pbdrv/clock.h>
 +#include <pbio/util.h>
 +#include <huck.h>
++#include <setjmp.h>
 +#include <stdbool.h>
 +#include <stddef.h>
 +#include <stdint.h>
@@ -1236,8 +1310,20 @@ index 0000000..588eab7
 +volatile uint8_t huck_io_slot = 0;
 +volatile uint8_t huck_last_result = HUCK_RES_NONE;
 +volatile uint8_t huck_last_slot = 0;
++volatile bool huck_bin_want_hid = false;
 +
 +static volatile bool huck_app_restart = false;
++static volatile bool huck_in_bin_exec = false;
++static volatile bool huck_bin_seen_release = false;
++static volatile bool huck_bin_stop_flag = false;
++static jmp_buf huck_bin_abort_jmp;
++static uint32_t huck_bin_exec_ram[HUCK_BIN_RAM_SIZE / 4] __attribute__((aligned(8)));
++static uint8_t ascii_to_hid(char c);
++static uint8_t huck_run_bin_slot(const uint8_t *src, uint16_t len);
++
++__attribute__((weak)) bool huck_usb_hid_is_ready_for_app(void) { return false; }
++__attribute__((weak)) bool huck_usb_hid_is_busy_for_app(void) { return false; }
++__attribute__((weak)) bool huck_usb_hid_send_for_app(const uint8_t report[8]) { (void)report; return false; }
 +
 +static const uint8_t default_icons[HUCK_NUM_SLOTS][5] = {
 +    // Slot 0: Keyboard
@@ -1468,10 +1554,26 @@ index 0000000..588eab7
 +    return false;
 +}
 +
++bool huck_slot_is_bin(uint8_t slot) {
++    if (slot == 0 || slot >= HUCK_NUM_SLOTS) {
++        return false;
++    }
++    uint16_t len = 0;
++    const char *src = huck_store_get_script(slot, &len);
++    if (!src || len < sizeof(huck_bin_hdr_t)) {
++        return false;
++    }
++    const uint8_t *b = (const uint8_t *)src;
++    return b[0] == 'H' && b[1] == 'B' && b[2] == 'I' && b[3] == 'N';
++}
++
 +bool huck_slot_is_app(uint8_t slot) {
 +    // Slot 1 (index 0) is always reserved as the primary USB HID keyboard slot.
 +    if (slot == 0 || slot >= HUCK_NUM_SLOTS) {
 +        return false;
++    }
++    if (huck_slot_is_bin(slot)) {
++        return true;
 +    }
 +    uint16_t len = 0;
 +    const char *src = huck_store_get_script(slot, &len);
@@ -1522,6 +1624,8 @@ index 0000000..588eab7
 +}
 +
 +void huck_stop(void) {
++    huck_bin_want_hid = false;
++    huck_bin_stop_flag = true;
 +    pbdrv_sound_stop();
 +    huck_mode = HUCK_MODE_IDLE;
 +    huck_last_result = HUCK_RES_ABORTED;
@@ -2567,6 +2671,10 @@ index 0000000..588eab7
 +    static uint32_t delay_ms;
 +    static huck_vm_res_t res;
 +
++    if (huck_in_bin_exec) {
++        return PBIO_ERROR_AGAIN;
++    }
++
 +    PBIO_OS_ASYNC_BEGIN(state);
 +
 +    for (;;) {
@@ -2586,6 +2694,18 @@ index 0000000..588eab7
 +            huck_done = true;
 +            pbio_os_request_poll();
 +            PBIO_OS_AWAIT_WHILE(state, huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart);
++            continue;
++        }
++
++        if (huck_slot_is_bin(slot)) {
++            huck_last_result = huck_run_bin_slot((const uint8_t *)src, len);
++            if (huck_mode == HUCK_MODE_RUN_APP) {
++                huck_done = true;
++                pbio_os_request_poll();
++            }
++            if (huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart) {
++                PBIO_OS_AWAIT_WHILE(state, huck_mode == HUCK_MODE_RUN_APP && !huck_app_restart);
++            }
 +            continue;
 +        }
 +
@@ -2912,6 +3032,333 @@ index 0000000..588eab7
 +
 +    act.type = HUCK_ACT_DONE;
 +    return act;
++}
++
++
++// ============================================================================
++// Native ARM Thumb-2 .bin Application Loader & Runtime API (HBIN ABI v1)
++// ============================================================================
++
++static bool api_should_stop(void) {
++    uint32_t btns = (uint32_t)pbdrv_button_get_pressed();
++    if (!huck_bin_seen_release) {
++        if ((btns & PBIO_BUTTON_CENTER) == 0) {
++            huck_bin_seen_release = true;
++        }
++    } else if ((btns & PBIO_BUTTON_CENTER) != 0) {
++        huck_bin_stop_flag = true;
++        huck_mode = HUCK_MODE_IDLE;
++        huck_done = true;
++        pbio_os_request_poll();
++    }
++    if (huck_mode != HUCK_MODE_RUN_APP || huck_app_restart ||
++        pbsys_status_test(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST)) {
++        huck_bin_stop_flag = true;
++    }
++    return huck_bin_stop_flag;
++}
++
++static void bin_pump_once(void) {
++    pbio_os_run_processes_and_wait_for_event();
++    (void)api_should_stop();
++}
++
++static void api_yield(void) {
++    if (huck_bin_stop_flag) {
++        longjmp(huck_bin_abort_jmp, 1);
++    }
++    bin_pump_once();
++}
++
++static void api_delay_ms(uint32_t ms) {
++    if (huck_bin_stop_flag) {
++        longjmp(huck_bin_abort_jmp, 1);
++    }
++    uint32_t start = pbdrv_clock_get_ms();
++    while ((uint32_t)(pbdrv_clock_get_ms() - start) < ms) {
++        bin_pump_once();
++        if (huck_bin_stop_flag) {
++            return;
++        }
++    }
++    if (ms == 0) {
++        bin_pump_once();
++    }
++}
++
++static uint32_t api_millis(void) {
++    return pbdrv_clock_get_ms();
++}
++
++static void api_led_set_hsv(uint16_t h, uint8_t s, uint8_t v) {
++    pbdrv_led_dev_t *led = NULL;
++    if (pbdrv_led_get_dev(0, &led) == PBIO_SUCCESS && led) {
++        uint16_t hue = (uint16_t)(h % 360u);
++        uint8_t sat = s > 100 ? 100 : s;
++        uint8_t val = v > 100 ? 100 : v;
++        pbdrv_led_set_hsv(led, (pbio_color_t)PBIO_COLOR_ENCODE(hue, sat, val));
++    }
++}
++
++static void api_led_off(void) {
++    pbdrv_led_dev_t *led = NULL;
++    if (pbdrv_led_get_dev(0, &led) == PBIO_SUCCESS && led) {
++        pbdrv_led_set_hsv(led, PBIO_COLOR_NONE);
++    }
++}
++
++static void api_matrix_clear(void) {
++#if PBIO_CONFIG_LIGHT_MATRIX
++    if (pbsys_hub_light_matrix) {
++        pbio_light_matrix_clear(pbsys_hub_light_matrix);
++    }
++#endif
++}
++
++static void api_matrix_set_pixel(uint8_t row, uint8_t col, uint8_t brightness) {
++#if PBIO_CONFIG_LIGHT_MATRIX
++    if (pbsys_hub_light_matrix && row < 5 && col < 5) {
++        pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, row, col, brightness > 100 ? 100 : brightness, true);
++    }
++#else
++    PBIO_UNUSED(row);
++    PBIO_UNUSED(col);
++    PBIO_UNUSED(brightness);
++#endif
++}
++
++static void api_matrix_show_bitmap(const uint8_t rows[5], uint8_t brightness) {
++#if PBIO_CONFIG_LIGHT_MATRIX
++    if (!pbsys_hub_light_matrix || !rows) {
++        return;
++    }
++    uint8_t b = brightness > 100 ? 100 : brightness;
++    for (uint8_t r = 0; r < 5; r++) {
++        uint8_t bits = rows[r];
++        for (uint8_t c = 0; c < 5; c++) {
++            bool on = (bits & (1u << (4 - c))) != 0;
++            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, on ? b : 0, true);
++        }
++    }
++#else
++    PBIO_UNUSED(rows);
++    PBIO_UNUSED(brightness);
++#endif
++}
++
++static void api_beep(uint16_t freq_hz, uint16_t duration_ms) {
++    if (freq_hz == 0) {
++        pbdrv_sound_stop();
++        return;
++    }
++    pbdrv_beep_start(freq_hz, 8);
++    if (duration_ms > 0) {
++        api_delay_ms(duration_ms);
++        pbdrv_sound_stop();
++    }
++}
++
++static void api_sound_stop(void) {
++    pbdrv_sound_stop();
++}
++
++static uint32_t api_buttons_get(void) {
++    uint32_t raw = (uint32_t)pbdrv_button_get_pressed();
++    uint32_t out = 0;
++    if (raw & PBIO_BUTTON_LEFT) out |= HUCK_BTN_LEFT;
++    if (raw & PBIO_BUTTON_CENTER) out |= HUCK_BTN_CENTER;
++    if (raw & PBIO_BUTTON_RIGHT) out |= HUCK_BTN_RIGHT;
++    if (raw & PBIO_BUTTON_RIGHT_UP) out |= HUCK_BTN_BT;
++    return out;
++}
++
++static bool api_usb_is_connected(void) {
++    return huck_usb_is_vbus_active();
++}
++
++static bool api_usb_hid_begin(void) {
++    if (!huck_usb_is_vbus_active()) {
++        return false;
++    }
++    huck_bin_want_hid = true;
++    pbio_os_request_poll();
++    uint32_t start = pbdrv_clock_get_ms();
++    while ((uint32_t)(pbdrv_clock_get_ms() - start) < 2800u) {
++        bin_pump_once();
++        if (huck_bin_stop_flag || !huck_usb_is_vbus_active()) {
++            huck_bin_want_hid = false;
++            return false;
++        }
++        if (huck_usb_hid_is_ready_for_app()) {
++            api_delay_ms(400);
++            return huck_usb_hid_is_ready_for_app();
++        }
++    }
++    huck_bin_want_hid = false;
++    return false;
++}
++
++static void api_usb_hid_key(uint8_t mod, uint8_t keycode, uint16_t hold_ms) {
++    if (!huck_usb_hid_is_ready_for_app() || huck_bin_stop_flag) {
++        return;
++    }
++    uint8_t report[8] = { mod, 0, keycode, 0, 0, 0, 0, 0 };
++    uint32_t t0 = pbdrv_clock_get_ms();
++    while (huck_usb_hid_is_busy_for_app() && (uint32_t)(pbdrv_clock_get_ms() - t0) < 200u) {
++        bin_pump_once();
++        if (huck_bin_stop_flag) return;
++    }
++    if (!huck_usb_hid_send_for_app(report)) {
++        return;
++    }
++    t0 = pbdrv_clock_get_ms();
++    while (huck_usb_hid_is_busy_for_app() && (uint32_t)(pbdrv_clock_get_ms() - t0) < 200u) {
++        bin_pump_once();
++        if (huck_bin_stop_flag) return;
++    }
++    api_delay_ms(hold_ms > 0 ? hold_ms : 8u);
++    if (huck_bin_stop_flag) {
++        return;
++    }
++    uint8_t rel[8] = { 0 };
++    huck_usb_hid_send_for_app(rel);
++    t0 = pbdrv_clock_get_ms();
++    while (huck_usb_hid_is_busy_for_app() && (uint32_t)(pbdrv_clock_get_ms() - t0) < 200u) {
++        bin_pump_once();
++        if (huck_bin_stop_flag) return;
++    }
++}
++
++static void api_usb_hid_type(const char *text, uint16_t char_delay_ms) {
++    if (!text) {
++        return;
++    }
++    uint16_t hold = (uint16_t)huck_store_get_key_hold();
++    uint16_t delay = char_delay_ms > 0 ? char_delay_ms : (uint16_t)huck_store_get_char_delay();
++    for (size_t i = 0; text[i] != '\0'; i++) {
++        if (api_should_stop() || !huck_usb_hid_is_ready_for_app()) {
++            break;
++        }
++        uint8_t code = ascii_to_hid(text[i]);
++        if (code == 0) {
++            continue;
++        }
++        uint8_t mod = (code & 0x80) ? 0x02 : 0x00;
++        api_usb_hid_key(mod, code & 0x7F, hold);
++        api_delay_ms(delay);
++    }
++}
++
++static void api_usb_hid_end(void) {
++    huck_bin_want_hid = false;
++    pbio_os_request_poll();
++    api_delay_ms(180);
++}
++
++static const huck_app_api_t huck_app_api = {
++    .abi_version = HUCK_BIN_ABI_VERSION,
++    .struct_size = sizeof(huck_app_api_t),
++    .delay_ms = api_delay_ms,
++    .millis = api_millis,
++    .yield = api_yield,
++    .should_stop = api_should_stop,
++    .led_set_hsv = api_led_set_hsv,
++    .led_off = api_led_off,
++    .matrix_clear = api_matrix_clear,
++    .matrix_set_pixel = api_matrix_set_pixel,
++    .matrix_show_bitmap = api_matrix_show_bitmap,
++    .beep = api_beep,
++    .sound_stop = api_sound_stop,
++    .buttons_get = api_buttons_get,
++    .usb_is_connected = api_usb_is_connected,
++    .usb_hid_begin = api_usb_hid_begin,
++    .usb_hid_key = api_usb_hid_key,
++    .usb_hid_type = api_usb_hid_type,
++    .usb_hid_end = api_usb_hid_end,
++};
++
++static uint8_t huck_run_bin_slot(const uint8_t *src, uint16_t len) {
++    if (!src || len < sizeof(huck_bin_hdr_t) || len > HUCK_BIN_RAM_SIZE) {
++        return HUCK_RES_ABORTED;
++    }
++
++    huck_bin_hdr_t hdr;
++    memcpy(&hdr, src, sizeof(hdr));
++    if (hdr.magic != HUCK_BIN_MAGIC || hdr.abi_version != HUCK_BIN_ABI_VERSION) {
++        return HUCK_RES_ABORTED;
++    }
++
++    uint32_t entry_clean = hdr.entry_off & ~1u;
++    if (entry_clean < sizeof(huck_bin_hdr_t) || entry_clean >= len) {
++        return HUCK_RES_ABORTED;
++    }
++    if ((hdr.got_off & 3u) != 0 || hdr.got_off > len ||
++        hdr.got_count > (uint32_t)((len - hdr.got_off) / 4u)) {
++        return HUCK_RES_ABORTED;
++    }
++    if (hdr.bss_off > HUCK_BIN_RAM_SIZE ||
++        hdr.bss_size > HUCK_BIN_RAM_SIZE - hdr.bss_off ||
++        hdr.total_size > HUCK_BIN_RAM_SIZE) {
++        return HUCK_RES_ABORTED;
++    }
++
++    memset(huck_bin_exec_ram, 0, sizeof(huck_bin_exec_ram));
++    memcpy(huck_bin_exec_ram, src, len);
++
++    uintptr_t base = (uintptr_t)huck_bin_exec_ram;
++    if (hdr.bss_size > 0) {
++        memset((uint8_t *)base + hdr.bss_off, 0, hdr.bss_size);
++    }
++    if (hdr.got_count > 0) {
++        uint32_t *got = (uint32_t *)(base + hdr.got_off);
++        for (uint32_t i = 0; i < hdr.got_count; i++) {
++            if (got[i] >= sizeof(huck_bin_hdr_t) && got[i] < hdr.total_size) {
++                got[i] += (uint32_t)base;
++            }
++        }
++    }
++
++    huck_in_bin_exec = true;
++    huck_bin_want_hid = false;
++    huck_bin_stop_flag = false;
++    huck_bin_seen_release = ((pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) == 0);
++
++    uint8_t result = HUCK_RES_OK;
++    if (setjmp(huck_bin_abort_jmp) == 0) {
++#if defined(__arm__) || defined(__thumb__)
++        uintptr_t entry_addr = base + (hdr.entry_off | 1u);
++        uintptr_t got_addr = base + hdr.got_off;
++        register const huck_app_api_t *r0_arg __asm__("r0") = &huck_app_api;
++        register uintptr_t r4_got __asm__("r4") = got_addr;
++        register uintptr_t r5_fn __asm__("r5") = entry_addr;
++        __asm__ volatile (
++            "dsb 0xF\n\t"
++            "isb 0xF\n\t"
++            "push {r4, r9}\n\t"
++            "mov r9, r4\n\t"
++            "blx r5\n\t"
++            "pop {r4, r9}\n\t"
++            : "+r" (r0_arg)
++            : "r" (r4_got), "r" (r5_fn)
++            : "r1", "r2", "r3", "r12", "lr", "memory", "cc"
++        );
++        (void)r0_arg;
++#else
++        (void)&huck_app_api;
++        result = HUCK_RES_ABORTED;
++#endif
++    } else {
++        result = HUCK_RES_ABORTED;
++    }
++
++    if (huck_bin_stop_flag) {
++        result = HUCK_RES_ABORTED;
++    }
++    huck_bin_want_hid = false;
++    huck_in_bin_exec = false;
++    pbdrv_sound_stop();
++    pbio_os_request_poll();
++    return result;
 +}
 +
 +#endif // PBSYS_CONFIG_STORAGE

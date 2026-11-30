@@ -2,7 +2,7 @@ name: Build SPIKE Hub firmware
 
 on:
   push:
-    paths: ['patches/**', 'tools/**', '.github/workflows/build.yml']
+    paths: ['patches/**', 'tools/**', 'examples/bin_apps/**', '.github/workflows/build.yml']
   workflow_dispatch:
 
 permissions:
@@ -34,6 +34,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
 
+      - name: Build native .bin apps
+        run: |
+          mkdir -p out_apps
+          chmod +x tools/build_app.sh
+          for src in examples/bin_apps/*.c; do
+            name="$(basename "${src%.c}")"
+            ./tools/build_app.sh "$src" "out_apps/${name}.bin"
+          done
+          (cd out_apps && zip -r huck-os-bin-apps.zip *.bin)
+
       - uses: astral-sh/setup-uv@v6
 
       - name: Build
@@ -55,9 +65,16 @@ jobs:
           name: huck-os-spikehub-firmware
           path: out/*
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: huck-os-bin-apps
+          path: out_apps/*
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view firmware-spike >/dev/null 2>&1 || gh release create firmware-spike --prerelease --target "$GITHUB_SHA" --title "SPIKE Hub firmware" --notes "Najnowszy build firmware USB HID dla SPIKE Prime Hub."
           gh release upload firmware-spike out/* --clobber
+          gh release view apps-bin >/dev/null 2>&1 || gh release create apps-bin --prerelease --target "$GITHUB_SHA" --title "HuckOS Binary Apps (.bin)" --notes "Skompilowane aplikacje ARM .bin gotowe do wgrania na Sloty 2-5 w HuckOS."
+          gh release upload apps-bin out_apps/* --clobber

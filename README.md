@@ -9,8 +9,8 @@ Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja
 | Gest | Działanie | Światło / Ekran 5×5 ||---|---|---|
 | Lewo / Prawo | wybiera aktywny slot 1–5 | Wyświetla zapisaną dla tego slotu ikonę 5×5 LED |
 | nic | czeka w spoczynku (zwykłe USB Pybricks) | białe światło przycisku |
-| klik środkowego | sprawdza wybrany slot i go odpala (Slot 1 = klawiatura USB HID; Sloty 2–5 = aplikacja `.c` na hubie lub DuckyScript po USB) | czerwone światło (USB) lub fioletowe (aplikacja `.c`) |
-| klik w trybie pracy | przerywa wykonywanie klawiatury lub aplikacji `.c` i wraca do spoczynku | białe |
+| klik środkowego | sprawdza wybrany slot i go odpala (Slot 1 = klawiatura USB HID; Sloty 2–5 = plik `.bin`, kod `.c` lub DuckyScript po USB) | czerwone światło (USB) lub fioletowe (aplikacja `.bin`/`.c`) |
+| klik w trybie pracy | przerywa wykonywanie klawiatury lub aplikacji i wraca do spoczynku | białe |
 | przytrzymanie 2 s / przycisk BT | tryb aplikacji (łączenie z aplikacją iOS HuckOS) | zielone miganie (ciągłe po połączeniu) |
 | przytrzymanie środkowego 5 s | trwale zapisuje sloty i ikony do flasha i wyłącza huba | miga na niebiesko |
 
@@ -28,15 +28,18 @@ Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja
      - 🛡️ **Bezpieczne (25 ms):** Dla starszych lub wolniejszych maszyn.
      - Płynny suwak 1–60 ms.
 
-3. **Mechanizm aplikacji i zarządzanie slotami (do 4095 B na slot):**
+3. **Skompilowane aplikacje ARM `.bin` (HBIN) i zarządzanie slotami (do 4095 B na slot):**
    - **Slot 1:** Główny, stały program klawiatury USB HID.
-   - **Sloty 2–5:** Własne programy użytkownika — aplikacje w języku **C** uruchamiane bezpośrednio na hubie (dioda RGB, matryca 5×5 LED, dźwięk, pętle `for`/`while`, `PBIO_OS_AWAIT_MS` / `delay_ms`) albo skrypty **DuckyScript** po USB.
-   - **Usuwanie programów:** Możliwość wyczyszczenia poszczególnych slotów jednym kliknięciem (przycisk *Usuń program ze slotu*).
-   - **Wgrywanie z pliku / ZIP / kodu C:** Import plików `.c`, `.ducky`, `.txt` oraz archiwów `.zip` (`STORE` i `DEFLATE`) bezpośrednio do edytora i zapis w wybranym slocie huba.
+   - **Sloty 2–5:** Własne programy użytkownika:
+     - **Natywne pliki `.bin` (ARM Thumb-2 `HBIN`)** — kompilowane z pełnego C (`./tools/build_app.sh plik.c`, z API diody RGB, matrycy 5×5, głośnika, przycisków i klawiatury USB HID) albo pobierane w aplikacji iOS z wydania `apps-bin`.
+     - **Aplikacje `.c` (Mini-C)** uruchamiane bezpośrednio na hubie.
+     - **Skrypty DuckyScript** po kablu USB.
+   - **Usuwanie programów:** Możliwość wyczyszczenia poszczególnych slotów jednym kliknięciem (przycisk *Usuń program*).
+   - **Wgrywanie z pliku / ZIP:** Import plików `.bin`, `.c`, `.ducky`, `.txt` oraz archiwów `.zip` (`STORE` i `DEFLATE`).
 
-## Obsługiwany język skryptów (DuckyScript oraz aplikacje C)
+## Obsługiwany język skryptów (`.bin`, `.c` oraz DuckyScript)
 
-Każdy ze slotów mieści do **4095 bajtów** (ponad 4 KB kodu):
+Każdy ze slotów mieści do **4095 bajtów**:
 - `STRING tekst` — wpisuje tekst z ustawioną szybkością
 - `STRINGLN tekst` — wpisuje tekst i wciska `Enter`
 - `DELAY 800` — pauza w milisekundach

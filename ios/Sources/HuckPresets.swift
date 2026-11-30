@@ -31,7 +31,41 @@ struct SpeedPreset: Identifiable {
     let keyHold: Int
 }
 
+struct BinAppCatalogItem: Identifiable {
+    let id = UUID()
+    let title: String
+    let subtitle: String
+    let fileName: String
+
+    var downloadURL: URL {
+        URL(string: "https://github.com/Eksemekse-dev/Huck-OS/releases/download/apps-bin/\(fileName)")!
+    }
+}
+
 enum HuckPresets {
+    static let binApps: [BinAppCatalogItem] = [
+        BinAppCatalogItem(
+            title: "Fioletowa dioda LED (.bin)",
+            subtitle: "Skompilowana aplikacja ARM: mruga centralną diodą na fioletowo",
+            fileName: "purple_blink_bin.bin"
+        ),
+        BinAppCatalogItem(
+            title: "Tęcza RGB + Beep (.bin)",
+            subtitle: "Skompilowana aplikacja ARM: płynna tęcza RGB i dźwięki",
+            fileName: "rainbow_beep_bin.bin"
+        ),
+        BinAppCatalogItem(
+            title: "Interaktywne 5x5 LED (.bin)",
+            subtitle: "Skompilowana aplikacja ARM: steruj kolumną 5x5 przyciskami Lewo/Prawo",
+            fileName: "matrix_anim_bin.bin"
+        ),
+        BinAppCatalogItem(
+            title: "USB HID + Dioda + Beep (.bin)",
+            subtitle: "Skompilowana aplikacja ARM: otwiera CMD po USB i sygnalizuje diodą",
+            fileName: "usb_hid_combo_bin.bin"
+        ),
+    ]
+
     static let defaultIcons: [[UInt8]] = [
         // Slot 0: Klawiatura
         [0x1F, 0x15, 0x1F, 0x0E, 0x04],
