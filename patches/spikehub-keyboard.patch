@@ -1179,7 +1179,7 @@ index 9f76711..2c99a05 100644
      pbio_os_process_start(&pbsys_system_poll_process, pbsys_system_poll_process_thread, NULL);
  
 diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
-index 57eac8d..52f0517 100644
+index 57eac8d..e55a8ea 100644
 --- a/lib/pbio/sys/hmi_pup.c
 +++ b/lib/pbio/sys/hmi_pup.c
 @@ -12,6 +12,7 @@
@@ -1193,43 +1193,7 @@ index 57eac8d..52f0517 100644
 @@ -48,13 +49,11 @@ pbio_light_matrix_t *pbsys_hub_light_matrix;
   * @param brightness   Brightness (0--100%).
   */
- static pbio_error_t boot_animation_process_boot_thread(pbio_os_state_t *state, void *context) {
-    static pbio_os_timer_t timer;
-    static uint8_t step;
-    const int num_steps = 30; // 3 seconds total (30 steps * 100ms)
-    bool booting = context;
-    PBIO_OS_ASYNC_BEGIN(state);
-    // 2-second power-on cooldown
-    {
-        static pbio_os_timer_t cd_timer;
-        PBIO_OS_AWAIT_MS(state, &cd_timer, 2000);
-    }
-    for (step = 1; step <= num_steps; step++) {
-        uint8_t brightness = booting ? (step * 100 / num_steps) : (100 - (step * 100 / num_steps));
-        if (booting && pbsys_hub_light_matrix) {
-            uint8_t frame = step % 6;
-            for (uint8_t r = 0; r < 5; r++) {
-                for (uint8_t c = 0; c < 5; c++) {
-                    bool on = false;
-                    if (frame == 0) on = (r == 2 && c == 2);
-                    else if (frame == 1) on = ((r+c)%2 == 0);
-                    else if (frame == 2) on = (r == c || r + c == 4);
-                    else if (frame == 3) on = (r == 0 || r == 4 || c == 0 || c == 4);
-                    else if (frame == 4) on = (r >= 1 && r <= 3 && c >= 1 && c <= 3);
-                    else on = true;
-                    pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, on ? brightness : 0, true);
-                }
-            }
-        } else {
-            light_matrix_show_idle_ui(brightness);
-        }
-        PBIO_OS_AWAIT_MS(state, &timer, 100);
-    }
-    pbio_busy_count_down();
-    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
-}
-
-static void light_matrix_show_idle_ui(uint8_t brightness) {
+ static void light_matrix_show_idle_ui(uint8_t brightness) {
 -    for (uint8_t r = 0; r < PBSYS_CONFIG_HMI_NUM_SLOTS; r++) {
 -        for (uint8_t c = 0; c < PBSYS_CONFIG_HMI_NUM_SLOTS; c++) {
 -            bool is_on = r < 3 && c > 0 && c < 4;
@@ -1244,7 +1208,58 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
  }
  
  /**
-@@ -219,7 +218,8 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+@@ -65,18 +64,45 @@ static pbio_error_t boot_animation_process_boot_thread(pbio_os_state_t *state, v
+ 
+     static pbio_os_timer_t timer;
+     static uint8_t step;
+-
+-    const int num_steps = 10;
++    const int num_steps = 30; // 3 seconds total (30 steps * 100ms)
+ 
+     // Makes the brightness increment or decrement.
+     bool booting = context;
+ 
+     PBIO_OS_ASYNC_BEGIN(state);
+ 
++    // 2-second power-on cooldown, not used when shutting down.
++    if (booting) {
++        PBIO_OS_AWAIT_MS(state, &timer, 2000);
++    }
++
+     for (step = 1; step <= num_steps; step++) {
+-        uint8_t brightness = booting ? step * (100 / num_steps) : 100 - (100 / num_steps) * step;
+-        light_matrix_show_idle_ui(brightness);
+-        PBIO_OS_AWAIT_MS(state, &timer, 200 / num_steps);
++        uint8_t brightness = booting ? (step * 100 / num_steps) : (100 - (step * 100 / num_steps));
++        if (booting && pbsys_hub_light_matrix) {
++            uint8_t frame = step % 6;
++            for (uint8_t r = 0; r < 5; r++) {
++                for (uint8_t c = 0; c < 5; c++) {
++                    bool on = false;
++                    if (frame == 0) {
++                        on = (r == 2 && c == 2);
++                    } else if (frame == 1) {
++                        on = ((r + c) % 2 == 0);
++                    } else if (frame == 2) {
++                        on = (r == c || r + c == 4);
++                    } else if (frame == 3) {
++                        on = (r == 0 || r == 4 || c == 0 || c == 4);
++                    } else if (frame == 4) {
++                        on = (r >= 1 && r <= 3 && c >= 1 && c <= 3);
++                    } else {
++                        on = true;
++                    }
++                    pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, on ? brightness : 0, true);
++                }
++            }
++        } else {
++            light_matrix_show_idle_ui(brightness);
++        }
++        PBIO_OS_AWAIT_MS(state, &timer, 100);
+     }
+     pbio_busy_count_down();
+ 
+@@ -219,7 +245,8 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
@@ -1254,7 +1269,7 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
      #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
      return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
      #else
-@@ -248,9 +248,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -248,9 +275,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
      // Used as a local variable in a few places, but the value needs to persist
      // during the async start advertising call.
      static bool should_advertise;
@@ -1271,7 +1286,7 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
      pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
  
      // Always start by setting initial connection state indications.
-@@ -262,7 +269,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -262,7 +296,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
  
          // Visually indicate current state on supported hubs.
          #if PBIO_CONFIG_LIGHT_MATRIX
@@ -1282,7 +1297,7 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
          #endif
  
          pbsys_hmi_host_update_indications();
-@@ -273,6 +282,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -273,6 +309,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          DEBUG_PRINT("Waiting for initial button release.\n");
          PBIO_OS_AWAIT_WHILE(state, ({
              if (pbsys_status_test(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST)) {
@@ -1292,7 +1307,7 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
                  return PBIO_ERROR_CANCELED;
              }
              pbdrv_button_get_pressed();
-@@ -287,26 +299,37 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -287,26 +326,37 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
              // Shutdown may be requested by a background process such as critical
              // battery or holding the power button.
              if (pbsys_status_test(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST)) {
@@ -1336,7 +1351,7 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
              PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
              continue;
          }
-@@ -314,65 +337,97 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -314,65 +364,88 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          // External program request takes precedence over buttons.
          if (pbsys_main_program_start_is_requested()) {
              DEBUG_PRINT("Start program from Pybricks Code.\n");
@@ -1442,24 +1457,31 @@ static void light_matrix_show_idle_ui(uint8_t brightness) {
  
 -        // On center, attempt to start program.
 +        // Center button: short click inspects selected slot and runs it (keyboard on Slot 1,
-+        // or C Hub App / keyboard on Slots 2-5), or exits Disk mode. Hold 2 s for iOS app mode, 5 s to turn off.
++        // or C Hub App / keyboard on Slots 2-5), or exits Disk mode. Hold 5 s to turn off.
++        // The Bluetooth button toggles iOS app mode.
          if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
-            if (huck_mode == HUCK_MODE_DISK) {
-                huck_disk_exit();
-            } else if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
-                huck_stop();
-                huck_done = false;
-                huck_return_to_app = false;
-                huck_mode = HUCK_MODE_IDLE;
-            } else {
-                huck_trigger_slot((uint8_t)pbsys_status_get_selected_slot(), false);
-            }
-            pbio_os_request_poll();
-            continue;
+-            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
+-            if (err == PBIO_SUCCESS) {
+-                DEBUG_PRINT("Start program with button\n");
+-                break;
++            if (huck_mode == HUCK_MODE_DISK) {
++                huck_disk_exit();
++            } else if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++                huck_stop();
++                huck_done = false;
++                huck_return_to_app = false;
++                huck_mode = HUCK_MODE_IDLE;
+             } else {
+-                DEBUG_PRINT("Requested program not available.\n");
+-                // We can run an animation here to indicate that the program is not available.
++                huck_trigger_slot((uint8_t)pbsys_status_get_selected_slot(), false);
+             }
++            pbio_os_request_poll();
++            continue;
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
-@@ -388,6 +443,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -388,6 +461,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          pbdrv_button_get_pressed();
      }));
  
