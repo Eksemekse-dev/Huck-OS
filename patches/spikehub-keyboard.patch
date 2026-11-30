@@ -1193,7 +1193,38 @@ index 57eac8d..52f0517 100644
 @@ -48,13 +49,11 @@ pbio_light_matrix_t *pbsys_hub_light_matrix;
   * @param brightness   Brightness (0--100%).
   */
- static void light_matrix_show_idle_ui(uint8_t brightness) {
+ static pbio_error_t boot_animation_process_boot_thread(pbio_os_state_t *state, void *context) {
+    static pbio_os_timer_t timer;
+    static uint8_t step;
+    const int num_steps = 30; // 3 seconds total (30 steps * 100ms)
+    bool booting = context;
+    PBIO_OS_ASYNC_BEGIN(state);
+    for (step = 1; step <= num_steps; step++) {
+        uint8_t brightness = booting ? (step * 100 / num_steps) : (100 - (step * 100 / num_steps));
+        if (booting && pbsys_hub_light_matrix) {
+            uint8_t frame = step % 6;
+            for (uint8_t r = 0; r < 5; r++) {
+                for (uint8_t c = 0; c < 5; c++) {
+                    bool on = false;
+                    if (frame == 0) on = (r == 2 && c == 2);
+                    else if (frame == 1) on = ((r+c)%2 == 0);
+                    else if (frame == 2) on = (r == c || r + c == 4);
+                    else if (frame == 3) on = (r == 0 || r == 4 || c == 0 || c == 4);
+                    else if (frame == 4) on = (r >= 1 && r <= 3 && c >= 1 && c <= 3);
+                    else on = true;
+                    pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, on ? brightness : 0, true);
+                }
+            }
+        } else {
+            light_matrix_show_idle_ui(brightness);
+        }
+        PBIO_OS_AWAIT_MS(state, &timer, 100);
+    }
+    pbio_busy_count_down();
+    PBIO_OS_ASYNC_END(PBIO_SUCCESS);
+}
+
+static void light_matrix_show_idle_ui(uint8_t brightness) {
 -    for (uint8_t r = 0; r < PBSYS_CONFIG_HMI_NUM_SLOTS; r++) {
 -        for (uint8_t c = 0; c < PBSYS_CONFIG_HMI_NUM_SLOTS; c++) {
 -            bool is_on = r < 3 && c > 0 && c < 4;
