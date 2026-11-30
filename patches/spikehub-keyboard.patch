@@ -1271,10 +1271,10 @@ index 57eac8d..cbdeb13 100644
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
 diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
 new file mode 100644
-index 0000000..23f6190
+index 0000000..db508db
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,2087 @@
+@@ -0,0 +1,2093 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine,
 +// DuckyScript parser, and Mini-C Hub App VM for SPIKE Hub.
@@ -1293,7 +1293,7 @@ index 0000000..23f6190
 +#include <pbdrv/clock.h>
 +#include <pbio/util.h>
 +#include <huck.h>
-+#include <setjmp.h>
++#include "storage.h"
 +#include <stdbool.h>
 +#include <stddef.h>
 +#include <stdint.h>
@@ -1316,8 +1316,6 @@ index 0000000..23f6190
 +static volatile bool huck_in_bin_exec = false;
 +static volatile bool huck_bin_seen_release = false;
 +static volatile bool huck_bin_stop_flag = false;
-+static jmp_buf huck_bin_abort_jmp;
-+static uint32_t huck_bin_exec_ram[HUCK_BIN_RAM_SIZE / 4] __attribute__((aligned(8)));
 +static uint8_t ascii_to_hid(char c);
 +static uint8_t huck_run_bin_slot(const uint8_t *src, uint16_t len);
 +
@@ -3065,14 +3063,14 @@ index 0000000..23f6190
 +
 +static void api_yield(void) {
 +    if (huck_bin_stop_flag) {
-+        longjmp(huck_bin_abort_jmp, 1);
++        return;
 +    }
 +    bin_pump_once();
 +}
 +
 +static void api_delay_ms(uint32_t ms) {
 +    if (huck_bin_stop_flag) {
-+        longjmp(huck_bin_abort_jmp, 1);
++        return;
 +    }
 +    uint32_t start = pbdrv_clock_get_ms();
 +    while ((uint32_t)(pbdrv_clock_get_ms() - start) < ms) {
@@ -3302,15 +3300,27 @@ index 0000000..23f6190
 +        return HUCK_RES_ABORTED;
 +    }
 +
-+    memset(huck_bin_exec_ram, 0, sizeof(huck_bin_exec_ram));
-+    memcpy(huck_bin_exec_ram, src, len);
++    pbsys_main_program_t prog;
++    memset(&prog, 0, sizeof(prog));
++    prog.id = PBSYS_CONFIG_STORAGE_NUM_SLOTS;
++    pbsys_storage_get_program_data(&prog);
 +
-+    uintptr_t base = (uintptr_t)huck_bin_exec_ram;
++    uintptr_t raw_start = (uintptr_t)prog.user_ram_start;
++    uintptr_t raw_end = (uintptr_t)prog.user_ram_end;
++    uintptr_t base = (raw_start + 7u) & ~((uintptr_t)7u);
++    if (raw_end <= base || (raw_end - base) < HUCK_BIN_RAM_SIZE) {
++        return HUCK_RES_ABORTED;
++    }
++
++    uint8_t *exec_ram = (uint8_t *)base;
++    memset(exec_ram, 0, hdr.total_size > len ? hdr.total_size : len);
++    memcpy(exec_ram, src, len);
++
 +    if (hdr.bss_size > 0) {
-+        memset((uint8_t *)base + hdr.bss_off, 0, hdr.bss_size);
++        memset(exec_ram + hdr.bss_off, 0, hdr.bss_size);
 +    }
 +    if (hdr.got_count > 0) {
-+        uint32_t *got = (uint32_t *)(base + hdr.got_off);
++        uint32_t *got = (uint32_t *)(exec_ram + hdr.got_off);
 +        for (uint32_t i = 0; i < hdr.got_count; i++) {
 +            if (got[i] >= sizeof(huck_bin_hdr_t) && got[i] < hdr.total_size) {
 +                got[i] += (uint32_t)base;
@@ -3324,32 +3334,28 @@ index 0000000..23f6190
 +    huck_bin_seen_release = ((pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) == 0);
 +
 +    uint8_t result = HUCK_RES_OK;
-+    if (setjmp(huck_bin_abort_jmp) == 0) {
 +#if defined(__arm__) || defined(__thumb__)
-+        uintptr_t entry_addr = base + (hdr.entry_off | 1u);
-+        uintptr_t got_addr = base + hdr.got_off;
-+        register const huck_app_api_t *r0_arg __asm__("r0") = &huck_app_api;
-+        register uintptr_t r4_got __asm__("r4") = got_addr;
-+        register uintptr_t r5_fn __asm__("r5") = entry_addr;
-+        __asm__ volatile (
-+            "dsb 0xF\n\t"
-+            "isb 0xF\n\t"
-+            "push {r4, r9}\n\t"
-+            "mov r9, r4\n\t"
-+            "blx r5\n\t"
-+            "pop {r4, r9}\n\t"
-+            : "+r" (r0_arg)
-+            : "r" (r4_got), "r" (r5_fn)
-+            : "r1", "r2", "r3", "r12", "lr", "memory", "cc"
-+        );
-+        (void)r0_arg;
++    uintptr_t entry_addr = base + (hdr.entry_off | 1u);
++    uintptr_t got_addr = base + hdr.got_off;
++    register const huck_app_api_t *r0_arg __asm__("r0") = &huck_app_api;
++    register uintptr_t r4_got __asm__("r4") = got_addr;
++    register uintptr_t r5_fn __asm__("r5") = entry_addr;
++    __asm__ volatile (
++        "dsb 0xF\n\t"
++        "isb 0xF\n\t"
++        "push {r4, r9}\n\t"
++        "mov r9, r4\n\t"
++        "blx r5\n\t"
++        "pop {r4, r9}\n\t"
++        : "+r" (r0_arg)
++        : "r" (r4_got), "r" (r5_fn)
++        : "r1", "r2", "r3", "r12", "lr", "memory", "cc"
++    );
++    (void)r0_arg;
 +#else
-+        (void)&huck_app_api;
-+        result = HUCK_RES_ABORTED;
++    (void)&huck_app_api;
++    result = HUCK_RES_ABORTED;
 +#endif
-+    } else {
-+        result = HUCK_RES_ABORTED;
-+    }
 +
 +    if (huck_bin_stop_flag) {
 +        result = HUCK_RES_ABORTED;
