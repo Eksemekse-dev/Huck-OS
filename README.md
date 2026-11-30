@@ -6,9 +6,11 @@ Oparty na [Pybricks](https://github.com/pybricks/pybricks-micropython) (licencja
 
 ## Przyciski na hubie i ekran 5×5 LED
 
-| Gest | Działanie | Światło / Ekran 5×5 ||---|---|---|
+| Gest | Działanie | Światło / Ekran 5×5 |
+|---|---|---|
 | Lewo / Prawo | wybiera aktywny slot 1–5 | Wyświetla zapisaną dla tego slotu ikonę 5×5 LED |
 | nic | czeka w spoczynku (zwykłe USB Pybricks) | białe światło przycisku |
+| Lewo + Prawo naraz (w trybie białym) | zamienia hub w **dysk USB (`HUCK-OS`)** z folderami `SLOT1`–`SLOT5` (wrzucanie `.bin` / `.c` / `.txt` bez kabla BLE); wyjście: Lewo+Prawo, Środkowy lub wysunięcie | błękitne światło (miga przy zapisie) + ikona dysku 5×5 |
 | klik środkowego | sprawdza wybrany slot i go odpala (Slot 1 = klawiatura USB HID; Sloty 2–5 = plik `.bin`, kod `.c` lub DuckyScript po USB) | czerwone światło (USB) lub fioletowe (aplikacja `.bin`/`.c`) |
 | klik w trybie pracy | przerywa wykonywanie klawiatury lub aplikacji i wraca do spoczynku | białe |
 | przytrzymanie 2 s / przycisk BT | tryb aplikacji (łączenie z aplikacją iOS HuckOS) | zielone miganie (ciągłe po połączeniu) |

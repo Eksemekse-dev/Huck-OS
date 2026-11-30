@@ -646,7 +646,7 @@ private struct FlipperView: View {
                 }
 
                 Section("Obsługa na samym hubie") {
-                    Text("• Lewo / Prawo: zmiana slotu 1–5 (na ekranie 5x5 widać przypisaną ikonę).\n• Środkowy przycisk (klik): sprawdza wybrany slot i odpala go (Slot 1 = klawiatura USB; Sloty 2–5 = skompilowana aplikacja .bin, kod .c lub DuckyScript).\n• Przytrzymaj 5 s: trwały zapis do pamięci flash i wyłączenie huba.")
+                    Text("• Lewo / Prawo: zmiana slotu 1–5 (na ekranie 5x5 widać przypisaną ikonę).\n• Środkowy przycisk (klik): sprawdza wybrany slot i odpala go (Slot 1 = klawiatura USB; Sloty 2–5 = skompilowana aplikacja .bin, kod .c lub DuckyScript).\n• Tryb biały + Lewo i Prawo naraz: montuje huba jako dysk USB (HUCK-OS, kolor błękitny) z folderami SLOT1–SLOT5 do wrzucania plików .bin / .c / .txt (wyjście: Lewo+Prawo, Środkowy lub Bezpieczne wysuwanie).\n• Przytrzymaj 5 s: trwały zapis do pamięci flash i wyłączenie huba.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

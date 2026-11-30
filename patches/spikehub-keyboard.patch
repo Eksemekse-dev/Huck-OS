@@ -1,8 +1,27 @@
 diff --git a/bricks/_common/common.mk b/bricks/_common/common.mk
-index d737e3b..b950c3e 100644
+index d737e3b..f3ed3ec 100644
 --- a/bricks/_common/common.mk
 +++ b/bricks/_common/common.mk
-@@ -586,6 +586,7 @@ endif
+@@ -165,6 +165,7 @@ INC += -I$(PBTOP)/lib/lsm6ds3tr_c_STdC/driver
+ endif
+ ifeq ($(PB_LIB_STM32_USB_DEVICE),1)
+ INC += -I$(PBTOP)/lib/STM32_USB_Device_Library/Core/Inc/
++INC += -I$(PBTOP)/lib/STM32_USB_Device_Library/Class/MSC/Inc/
+ endif
+ ifeq ($(PB_MCU_FAMILY),TIAM1808)
+ INC += -I$(PBTOP)/lib/pbio/platform/ev3/osek
+@@ -577,6 +578,10 @@ SRC_STM32_USB_DEV = $(addprefix lib/STM32_USB_Device_Library/,\
+ 	Core/Src/usbd_core.c \
+ 	Core/Src/usbd_ctlreq.c \
+ 	Core/Src/usbd_ioreq.c \
++	Class/MSC/Src/usbd_msc.c \
++	Class/MSC/Src/usbd_msc_bot.c \
++	Class/MSC/Src/usbd_msc_data.c \
++	Class/MSC/Src/usbd_msc_scsi.c \
+ 	)
+ 
+ ifeq ($(PB_LIB_STM32_USB_DEVICE),1)
+@@ -586,6 +591,7 @@ endif
  SRC_STM32_USB_DEV += $(addprefix lib/pbio/drv/usb/stm32_usbd/,\
  	usbd_conf.c \
  	usbd_desc.c \
@@ -244,8 +263,23 @@ index 33703bc..1464b93 100644
  }
  
  /**
+diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_conf.h b/lib/pbio/drv/usb/stm32_usbd/usbd_conf.h
+index ed46f2e..45556bb 100644
+--- a/lib/pbio/drv/usb/stm32_usbd/usbd_conf.h
++++ b/lib/pbio/drv/usb/stm32_usbd/usbd_conf.h
+@@ -12,4 +12,10 @@
+ #define USBD_SELF_POWERED                     0
+ #define USBD_CLASS_BOS_ENABLED                1
+ 
++#include <stdint.h>
++void *huck_usbd_malloc(uint32_t size);
++void huck_usbd_free(void *ptr);
++#define USBD_malloc                           huck_usbd_malloc
++#define USBD_free                             huck_usbd_free
++
+ #endif /* _USBD_CONF_H_ */
 diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
-index 683b565..7d0bbe2 100644
+index 683b565..6fe0b5a 100644
 --- a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
 +++ b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.c
 @@ -49,6 +49,7 @@
@@ -256,7 +290,7 @@ index 683b565..7d0bbe2 100644
  
  #include "usbd_core.h"
  #include "usbd_conf.h"
-@@ -231,6 +232,57 @@ USBD_DescriptorsTypeDef USBD_Pybricks_Desc = {
+@@ -231,6 +232,108 @@ USBD_DescriptorsTypeDef USBD_Pybricks_Desc = {
      .GetBOSDescriptor = NULL,
  };
  
@@ -311,18 +345,70 @@ index 683b565..7d0bbe2 100644
 +    .GetBOSDescriptor = NULL,
 +};
 +
++#define HUCK_MSC_USB_PID 0x484D
++#define HUCK_MSC_PROD_STR "HuckOS Disk"
++
++static const pbdrv_usb_dev_desc_union_t USBD_Huck_MSC_DeviceDesc = {
++    .s = {
++        .bLength = sizeof(pbdrv_usb_dev_desc_t),
++        .bDescriptorType = DESC_TYPE_DEVICE,
++        .bcdUSB = 0x0200,
++        .bDeviceClass = 0x00,
++        .bDeviceSubClass = 0x00,
++        .bDeviceProtocol = 0x00,
++        .bMaxPacketSize0 = USB_MAX_EP0_SIZE,
++        .idVendor = HUCK_USB_VID,
++        .idProduct = HUCK_MSC_USB_PID,
++        .bcdDevice = 0x0100,
++        .iManufacturer = USBD_IDX_MFC_STR,
++        .iProduct = USBD_IDX_PRODUCT_STR,
++        .iSerialNumber = USBD_IDX_SERIAL_STR,
++        .bNumConfigurations = USBD_MAX_NUM_CONFIGURATION,
++    }
++};
++
++static uint8_t *USBD_Huck_MSC_DeviceDescriptor(USBD_SpeedTypeDef speed, uint16_t *length) {
++    UNUSED(speed);
++    *length = sizeof(USBD_Huck_MSC_DeviceDesc.s);
++    return (uint8_t *)&USBD_Huck_MSC_DeviceDesc;
++}
++
++static uint8_t *USBD_Huck_MSC_ProductStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *length) {
++    static uint8_t desc[2 + 2 * (sizeof(HUCK_MSC_PROD_STR) - 1)];
++    UNUSED(speed);
++    size_t name_len = sizeof(HUCK_MSC_PROD_STR) - 1;
++    desc[0] = (uint8_t)(2 + 2 * name_len);
++    desc[1] = USB_DESC_TYPE_STRING;
++    for (size_t i = 0; i < name_len; i++) {
++        desc[2 + 2 * i] = (uint8_t)HUCK_MSC_PROD_STR[i];
++        desc[2 + 2 * i + 1] = 0;
++    }
++    *length = desc[0];
++    return desc;
++}
++
++USBD_DescriptorsTypeDef USBD_Huck_MSC_Desc = {
++    .GetDeviceDescriptor = USBD_Huck_MSC_DeviceDescriptor,
++    .GetLangIDStrDescriptor = USBD_Pybricks_LangIDStrDescriptor,
++    .GetManufacturerStrDescriptor = USBD_Pybricks_ManufacturerStrDescriptor,
++    .GetProductStrDescriptor = USBD_Huck_MSC_ProductStrDescriptor,
++    .GetSerialStrDescriptor = USBD_Pybricks_SerialStrDescriptor,
++    .GetBOSDescriptor = NULL,
++};
++
  void USBD_Pybricks_Desc_Init(void) {
      // the same firmware runs on both SPIKE Prime and Robot Inventor so we need
      // to dynamically set the PID based on the variant
 diff --git a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h
-index 6662696..1ecfc36 100644
+index 6662696..9a3c2e2 100644
 --- a/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h
 +++ b/lib/pbio/drv/usb/stm32_usbd/usbd_desc.h
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #include "usbd_def.h"
  
  extern USBD_DescriptorsTypeDef USBD_Pybricks_Desc;
 +extern USBD_DescriptorsTypeDef USBD_Huck_Desc;
++extern USBD_DescriptorsTypeDef USBD_Huck_MSC_Desc;
  void USBD_Pybricks_Desc_Init(void);
  
  #endif /* _USBD_DESC_H_ */
@@ -877,10 +963,10 @@ index 2769e6b..4a6896c 100644
  }
 diff --git a/lib/pbio/include/huck.h b/lib/pbio/include/huck.h
 new file mode 100644
-index 0000000..ee2174b
+index 0000000..6b268b1
 --- /dev/null
 +++ b/lib/pbio/include/huck.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,163 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: USB HID keyboard, Flipper DuckyScript engine & C App VM for SPIKE Hub.
 +#ifndef HUCK_H
@@ -945,6 +1031,7 @@ index 0000000..ee2174b
 +    HUCK_MODE_APP = 1,      // Green blinking, waiting for iOS app / Pybricks Code.
 +    HUCK_MODE_KEYBOARD = 2, // Red, USB HID keyboard over cable.
 +    HUCK_MODE_RUN_APP = 3,  // Running a .c Hub application directly on SPIKE Hub.
++    HUCK_MODE_DISK = 4,     // USB Mass Storage FAT12 disk (HUCK-OS) with SLOT1..SLOT5 folders.
 +} huck_mode_t;
 +
 +typedef enum {
@@ -1023,6 +1110,25 @@ index 0000000..ee2174b
 +void huck_exec_init(huck_exec_t *ctx, uint8_t slot);
 +huck_action_t huck_exec_next(huck_exec_t *ctx);
 +
++
++// USB Mass Storage FAT12 Disk Mode
++bool huck_disk_enter(void);
++void huck_disk_exit(void);
++void huck_disk_poll(void);
++bool huck_disk_is_busy(void);
++void huck_display_disk_icon(uint8_t brightness);
++void *huck_usbd_malloc(uint32_t size);
++void huck_usbd_free(void *ptr);
++
++int8_t huck_msc_init(uint8_t lun);
++int8_t huck_msc_get_capacity(uint8_t lun, uint32_t *block_num, uint16_t *block_size);
++int8_t huck_msc_is_ready(uint8_t lun);
++int8_t huck_msc_is_write_protected(uint8_t lun);
++int8_t huck_msc_read(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t blk_len);
++int8_t huck_msc_write(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t blk_len);
++int8_t huck_msc_get_max_lun(void);
++extern int8_t huck_msc_inquiry[36];
++
 +#endif // HUCK_H
 diff --git a/lib/pbio/platform/prime_hub_f4/pbsysconfig.h b/lib/pbio/platform/prime_hub_f4/pbsysconfig.h
 index ac43fef..3a62829 100644
@@ -1073,7 +1179,7 @@ index 9f76711..2c99a05 100644
      pbio_os_process_start(&pbsys_system_poll_process, pbsys_system_poll_process_thread, NULL);
  
 diff --git a/lib/pbio/sys/hmi_pup.c b/lib/pbio/sys/hmi_pup.c
-index 57eac8d..cbdeb13 100644
+index 57eac8d..52f0517 100644
 --- a/lib/pbio/sys/hmi_pup.c
 +++ b/lib/pbio/sys/hmi_pup.c
 @@ -12,6 +12,7 @@
@@ -1084,7 +1190,7 @@ index 57eac8d..cbdeb13 100644
  #include <pbdrv/bluetooth.h>
  #include <pbio/bluetooth.h>
  #include <pbdrv/led.h>
-@@ -48,13 +49,7 @@ pbio_light_matrix_t *pbsys_hub_light_matrix;
+@@ -48,13 +49,11 @@ pbio_light_matrix_t *pbsys_hub_light_matrix;
   * @param brightness   Brightness (0--100%).
   */
  static void light_matrix_show_idle_ui(uint8_t brightness) {
@@ -1094,12 +1200,15 @@ index 57eac8d..cbdeb13 100644
 -            is_on |= (r == 4 && c == pbsys_status_get_selected_slot());
 -            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, is_on ? brightness : 0, true);
 -        }
--    }
++    if (huck_mode == HUCK_MODE_DISK) {
++        huck_display_disk_icon(brightness);
++        return;
+     }
 +    huck_display_slot_icon(pbsys_status_get_selected_slot(), brightness);
  }
  
  /**
-@@ -219,7 +214,8 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
+@@ -219,7 +218,8 @@ static pbio_error_t start_advertising(pbio_os_state_t *state, bool advertise) {
      PBIO_OS_ASYNC_END(PBIO_SUCCESS);
  }
  
@@ -1109,7 +1218,7 @@ index 57eac8d..cbdeb13 100644
      #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
      return pbsys_storage_settings_get_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED);
      #else
-@@ -248,9 +244,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -248,9 +248,16 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
      // Used as a local variable in a few places, but the value needs to persist
      // during the async start advertising call.
      static bool should_advertise;
@@ -1126,7 +1235,7 @@ index 57eac8d..cbdeb13 100644
      pbio_os_timer_set(&idle_timer, PBSYS_CONFIG_HMI_IDLE_TIMEOUT_MS);
  
      // Always start by setting initial connection state indications.
-@@ -262,7 +265,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -262,7 +269,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
  
          // Visually indicate current state on supported hubs.
          #if PBIO_CONFIG_LIGHT_MATRIX
@@ -1137,7 +1246,33 @@ index 57eac8d..cbdeb13 100644
          #endif
  
          pbsys_hmi_host_update_indications();
-@@ -298,15 +303,23 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -273,6 +282,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         DEBUG_PRINT("Waiting for initial button release.\n");
+         PBIO_OS_AWAIT_WHILE(state, ({
+             if (pbsys_status_test(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST)) {
++                if (huck_mode == HUCK_MODE_DISK) {
++                    huck_disk_exit();
++                }
+                 return PBIO_ERROR_CANCELED;
+             }
+             pbdrv_button_get_pressed();
+@@ -287,26 +299,37 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+             // Shutdown may be requested by a background process such as critical
+             // battery or holding the power button.
+             if (pbsys_status_test(PBIO_PYBRICKS_STATUS_SHUTDOWN_REQUEST)) {
++                if (huck_mode == HUCK_MODE_DISK) {
++                    huck_disk_exit();
++                }
+                 return PBIO_ERROR_CANCELED;
+             }
+ 
+-            // Exit on timeout except while connected to host.
+-            if (pbsys_host_is_connected()) {
++            // Exit on timeout except while connected to host or mounted as USB disk.
++            if (pbsys_host_is_connected() || huck_mode == HUCK_MODE_DISK) {
+                 pbio_os_timer_reset(&idle_timer);
+             } else if (pbio_os_timer_is_expired(&idle_timer)) {
+                 return PBIO_ERROR_TIMEDOUT;
              }
  
              // Wait condition: button pressed, program start requested, or connection change.
@@ -1165,7 +1300,14 @@ index 57eac8d..cbdeb13 100644
              PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
              continue;
          }
-@@ -318,34 +331,13 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -314,65 +337,97 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+         // External program request takes precedence over buttons.
+         if (pbsys_main_program_start_is_requested()) {
+             DEBUG_PRINT("Start program from Pybricks Code.\n");
++            if (huck_mode == HUCK_MODE_DISK) {
++                huck_disk_exit();
++            }
+             break;
          }
  
          #if PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
@@ -1192,7 +1334,9 @@ index 57eac8d..cbdeb13 100644
 -                // state, and Bluetooth advertising is updated to match.
 -                pbsys_storage_settings_set_flag(PBSYS_STORAGE_SETTINGS_FLAGS_BLUETOOTH_ENABLED, !bluetooth_is_enabled());
 -                should_advertise = bluetooth_is_enabled();
--            }
++            if (huck_mode == HUCK_MODE_DISK) {
++                huck_disk_exit();
+             }
 -
 -            // Set requested state.
 +            huck_return_to_app = false;
@@ -1205,31 +1349,64 @@ index 57eac8d..cbdeb13 100644
              continue;
          }
          #endif // PBSYS_CONFIG_HMI_PUP_BLUETOOTH_BUTTON
-@@ -353,26 +345,46 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+ 
          #if PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
-         // On right, increment slot when possible, then start waiting on new inputs.
-         if (pbdrv_button_get_pressed() & PBIO_BUTTON_RIGHT) {
-+            if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
-+                huck_stop();
-+                huck_done = false;
+-        // On right, increment slot when possible, then start waiting on new inputs.
+-        if (pbdrv_button_get_pressed() & PBIO_BUTTON_RIGHT) {
+-            pbsys_status_increment_selected_slot(true);
+-            continue;
+-        }
+-        // On left, decrement slot when possible, then start waiting on new inputs.
+-        if (pbdrv_button_get_pressed() & PBIO_BUTTON_LEFT) {
+-            pbsys_status_increment_selected_slot(false);
+-            continue;
++        // Left + Right simultaneous click in white (IDLE) mode enters USB Mass Storage Disk mode.
++        // Single Left or Right changes the active slot (disabled while Disk mode is mounted).
++        if (pbdrv_button_get_pressed() & (PBIO_BUTTON_LEFT | PBIO_BUTTON_RIGHT)) {
++            static uint32_t lr_seen;
++            lr_seen = pbdrv_button_get_pressed() & (PBIO_BUTTON_LEFT | PBIO_BUTTON_RIGHT);
++            if (lr_seen != (PBIO_BUTTON_LEFT | PBIO_BUTTON_RIGHT)) {
++                pbio_os_timer_set(&press_timer, 90);
++                PBIO_OS_AWAIT_UNTIL(state, ({
++                    uint32_t cur = pbdrv_button_get_pressed() & (PBIO_BUTTON_LEFT | PBIO_BUTTON_RIGHT);
++                    lr_seen |= cur;
++                    cur == 0 || lr_seen == (PBIO_BUTTON_LEFT | PBIO_BUTTON_RIGHT) || pbio_os_timer_is_expired(&press_timer);
++                }));
 +            }
-             pbsys_status_increment_selected_slot(true);
-             continue;
-         }
-         // On left, decrement slot when possible, then start waiting on new inputs.
-         if (pbdrv_button_get_pressed() & PBIO_BUTTON_LEFT) {
-+            if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
-+                huck_stop();
-+                huck_done = false;
++            if (lr_seen == (PBIO_BUTTON_LEFT | PBIO_BUTTON_RIGHT)) {
++                if (huck_mode == HUCK_MODE_IDLE) {
++                    huck_disk_enter();
++                } else if (huck_mode == HUCK_MODE_DISK) {
++                    huck_disk_exit();
++                }
++                pbio_os_request_poll();
++                continue;
 +            }
-             pbsys_status_increment_selected_slot(false);
-             continue;
++            if (huck_mode == HUCK_MODE_DISK) {
++                continue;
++            }
++            if (lr_seen & PBIO_BUTTON_RIGHT) {
++                if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++                    huck_stop();
++                    huck_done = false;
++                }
++                pbsys_status_increment_selected_slot(true);
++                continue;
++            }
++            if (lr_seen & PBIO_BUTTON_LEFT) {
++                if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++                    huck_stop();
++                    huck_done = false;
++                }
++                pbsys_status_increment_selected_slot(false);
++                continue;
++            }
          }
          #endif // PBSYS_CONFIG_HMI_PUP_LEFT_RIGHT_ENABLE
  
 -        // On center, attempt to start program.
 +        // Center button: short click inspects selected slot and runs it (keyboard on Slot 1,
-+        // or C Hub App / keyboard on Slots 2-5). Hold 2 s for iOS app mode, 5 s to turn off.
++        // or C Hub App / keyboard on Slots 2-5), or exits Disk mode. Hold 2 s for iOS app mode, 5 s to turn off.
          if (pbdrv_button_get_pressed() & PBIO_BUTTON_CENTER) {
 -            pbio_error_t err = pbsys_main_program_request_start(pbsys_status_get_selected_slot(), PBSYS_MAIN_PROGRAM_START_REQUEST_TYPE_HUB_UI);
 -            if (err == PBIO_SUCCESS) {
@@ -1237,10 +1414,14 @@ index 57eac8d..cbdeb13 100644
 -                break;
 +            pbio_os_timer_set(&press_timer, 2000);
 +            PBIO_OS_AWAIT_UNTIL(state, !pbdrv_button_get_pressed() || pbio_os_timer_is_expired(&press_timer));
-+
 +            if (pbio_os_timer_is_expired(&press_timer)) {
++                if (huck_mode == HUCK_MODE_DISK) {
++                    huck_disk_exit();
++                }
 +                huck_return_to_app = false;
 +                huck_mode = HUCK_MODE_APP;
++            } else if (huck_mode == HUCK_MODE_DISK) {
++                huck_disk_exit();
 +            } else if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
 +                huck_stop();
 +                huck_done = false;
@@ -1252,14 +1433,13 @@ index 57eac8d..cbdeb13 100644
 +                huck_trigger_slot((uint8_t)pbsys_status_get_selected_slot(), false);
              }
 +            pbio_os_request_poll();
-+
 +            should_advertise = (huck_mode == HUCK_MODE_APP) && !pbsys_host_is_connected();
 +            PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, should_advertise));
 +            continue;
          }
  
          DEBUG_PRINT("No valid action selected, start over.\n");
-@@ -388,6 +400,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
+@@ -388,6 +443,9 @@ static pbio_error_t run_ui(pbio_os_state_t *state) {
          pbdrv_button_get_pressed();
      }));
  
@@ -1271,15 +1451,16 @@ index 57eac8d..cbdeb13 100644
      PBIO_OS_AWAIT(state, &sub, start_advertising(&sub, false));
 diff --git a/lib/pbio/sys/huck.c b/lib/pbio/sys/huck.c
 new file mode 100644
-index 0000000..db508db
+index 0000000..1de1fc7
 --- /dev/null
 +++ b/lib/pbio/sys/huck.c
-@@ -0,0 +1,2093 @@
+@@ -0,0 +1,2869 @@
 +// SPDX-License-Identifier: MIT
 +// Huck-OS: Persistent 5-slot DuckyScript storage, 5x5 icon engine,
 +// DuckyScript parser, and Mini-C Hub App VM for SPIKE Hub.
 +
 +#include <pbsys/config.h>
++#include <pbsys/hmi.h>
 +#include <pbsys/light.h>
 +#include <pbsys/status.h>
 +#include <pbsys/storage.h>
@@ -1534,8 +1715,8 @@ index 0000000..db508db
 +        }
 +    }
 +#else
-+    PBIO_UNUSED(slot);
-+    PBIO_UNUSED(brightness);
++    (void)slot;
++    (void)brightness;
 +#endif
 +}
 +
@@ -1601,6 +1782,9 @@ index 0000000..db508db
 +}
 +
 +void huck_trigger_slot(uint8_t slot, bool return_to_app) {
++    if (huck_mode == HUCK_MODE_DISK) {
++        huck_disk_exit();
++    }
 +    if (slot >= HUCK_NUM_SLOTS) {
 +        slot = 0;
 +    }
@@ -1622,6 +1806,9 @@ index 0000000..db508db
 +}
 +
 +void huck_stop(void) {
++    if (huck_mode == HUCK_MODE_DISK) {
++        huck_disk_exit();
++    }
 +    huck_bin_want_hid = false;
 +    huck_bin_stop_flag = true;
 +    pbdrv_sound_stop();
@@ -3119,9 +3306,9 @@ index 0000000..db508db
 +        pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, row, col, brightness > 100 ? 100 : brightness, true);
 +    }
 +#else
-+    PBIO_UNUSED(row);
-+    PBIO_UNUSED(col);
-+    PBIO_UNUSED(brightness);
++    (void)row;
++    (void)col;
++    (void)brightness;
 +#endif
 +}
 +
@@ -3139,8 +3326,8 @@ index 0000000..db508db
 +        }
 +    }
 +#else
-+    PBIO_UNUSED(rows);
-+    PBIO_UNUSED(brightness);
++    (void)rows;
++    (void)brightness;
 +#endif
 +}
 +
@@ -3365,6 +3552,775 @@ index 0000000..db508db
 +    pbdrv_sound_stop();
 +    pbio_os_request_poll();
 +    return result;
++}
++
++
++// ============================================================================
++// USB Mass Storage FAT12 RAM Disk (HUCK-OS) with SLOT1..SLOT5 folders
++// ============================================================================
++
++#define HUCK_DISK_SECTOR_SIZE      512u
++#define HUCK_DISK_MAX_SECTORS      320u // 160 KB (fits in 1 FAT12 sector: max 341 clusters)
++#define HUCK_DISK_MIN_SECTORS      64u
++#define HUCK_DISK_ALLOC_RESERVE    1024u
++#define HUCK_DISK_META_RESERVE     512u
++#define HUCK_DISK_FAT_SECTORS      1u
++#define HUCK_DISK_NUM_FATS         2u
++#define HUCK_DISK_ROOT_ENTRIES     64u
++#define HUCK_DISK_ROOT_SECTORS     ((HUCK_DISK_ROOT_ENTRIES * 32u) / HUCK_DISK_SECTOR_SIZE) // 4
++#define HUCK_DISK_DATA_START_SEC   (1u + HUCK_DISK_NUM_FATS * HUCK_DISK_FAT_SECTORS + HUCK_DISK_ROOT_SECTORS) // 7
++#define HUCK_FAT_INIT_DATE         0x5A21u // 2025-01-01
++#define HUCK_FAT_INIT_TIME         0x0000u
++
++typedef struct {
++    bool present;
++    uint8_t name83[11];
++    uint16_t len;
++    uint32_t crc;
++} huck_disk_slot_state_t;
++
++typedef struct {
++    huck_disk_slot_state_t init[HUCK_NUM_SLOTS];
++    huck_disk_slot_state_t synced[HUCK_NUM_SLOTS];
++} huck_disk_meta_t;
++
++int8_t huck_msc_inquiry[36] = {
++    0x00, // Direct Access Device
++    0x80, // Removable Medium
++    0x02, // SPC-2
++    0x02, // Response Data Format
++    31,   // Additional length (36 - 5)
++    0x00, 0x00, 0x00,
++    'H', 'u', 'c', 'k', 'O', 'S', ' ', ' ',
++    'H', 'U', 'C', 'K', '-', 'O', 'S', ' ',
++    'D', 'i', 's', 'k', ' ', ' ', ' ', ' ',
++    '1', '.', '0', '0',
++};
++
++static uint8_t *disk_alloc_buf;
++static huck_disk_meta_t *disk_meta;
++static uint8_t *disk_ram;
++static uint32_t disk_sectors;
++static uint32_t disk_data_clusters;
++static volatile bool disk_ready;
++static volatile bool disk_dirty;
++static volatile uint32_t disk_last_write_ms;
++
++static const char huck_disk_readme[] =
++    "HUCK-OS SPIKE HUB DISK\r\n"
++    "======================\r\n"
++    "Drop files into SLOT1..SLOT5 folders:\r\n"
++    "- SLOT1: DuckyScript .txt only (USB HID keyboard)\r\n"
++    "- SLOT2..SLOT5: .bin (HBIN ARM app), .c (Mini-C), or .txt (DuckyScript)\r\n"
++    "\r\n"
++    "Controls:\r\n"
++    "- Left+Right (white) / Center / Eject: Save & exit Disk mode\r\n"
++    "- Center click (white): Run selected slot\r\n"
++    "- Left / Right: Select slot 1..5\r\n"
++    "- Bluetooth button or hold Center 2s: iOS BLE App mode\r\n";
++
++static uint32_t huck_crc32(const uint8_t *data, size_t len) {
++    uint32_t crc = 0xFFFFFFFFu;
++    for (size_t i = 0; i < len; i++) {
++        crc ^= data[i];
++        for (int b = 0; b < 8; b++) {
++            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
++            crc = (crc >> 1) ^ (0xEDB88320u & mask);
++        }
++    }
++    return ~crc;
++}
++
++static uint32_t huck_crc32_step(uint32_t crc, const uint8_t *data, size_t len) {
++    for (size_t i = 0; i < len; i++) {
++        crc ^= data[i];
++        for (int b = 0; b < 8; b++) {
++            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
++            crc = (crc >> 1) ^ (0xEDB88320u & mask);
++        }
++    }
++    return crc;
++}
++
++static void wr_le16(uint8_t *p, uint16_t v) {
++    p[0] = (uint8_t)(v & 0xFFu);
++    p[1] = (uint8_t)(v >> 8);
++}
++
++static void wr_le32(uint8_t *p, uint32_t v) {
++    p[0] = (uint8_t)(v & 0xFFu);
++    p[1] = (uint8_t)((v >> 8) & 0xFFu);
++    p[2] = (uint8_t)((v >> 16) & 0xFFu);
++    p[3] = (uint8_t)((v >> 24) & 0xFFu);
++}
++
++static uint16_t rd_le16(const uint8_t *p) {
++    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static uint32_t rd_le32(const uint8_t *p) {
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint16_t fat12_get(const uint8_t *fat, uint16_t clus) {
++    uint32_t off = (uint32_t)clus + ((uint32_t)clus >> 1);
++    if (off + 1u >= HUCK_DISK_SECTOR_SIZE) {
++        return 0xFFFu;
++    }
++    uint16_t val = rd_le16(fat + off);
++    return (clus & 1u) ? (uint16_t)(val >> 4) : (uint16_t)(val & 0x0FFFu);
++}
++
++static void fat12_set(uint8_t *fat, uint16_t clus, uint16_t val) {
++    uint32_t off = (uint32_t)clus + ((uint32_t)clus >> 1);
++    if (off + 1u >= HUCK_DISK_SECTOR_SIZE) {
++        return;
++    }
++    val &= 0x0FFFu;
++    if (clus & 1u) {
++        fat[off] = (uint8_t)((fat[off] & 0x0Fu) | ((val & 0x0Fu) << 4));
++        fat[off + 1u] = (uint8_t)(val >> 4);
++    } else {
++        fat[off] = (uint8_t)(val & 0xFFu);
++        fat[off + 1u] = (uint8_t)((fat[off + 1u] & 0xF0u) | ((val >> 8) & 0x0Fu));
++    }
++}
++
++static uint8_t *disk_sector_ptr(uint32_t lba) {
++    if (!disk_ram || lba >= disk_sectors) {
++        return NULL;
++    }
++    return disk_ram + lba * HUCK_DISK_SECTOR_SIZE;
++}
++
++static uint8_t *disk_cluster_ptr(uint16_t clus) {
++    if (clus < 2u || (uint32_t)(clus - 2u) >= disk_data_clusters) {
++        return NULL;
++    }
++    return disk_sector_ptr(HUCK_DISK_DATA_START_SEC + (uint32_t)(clus - 2u));
++}
++
++static void fat_write_dirent(uint8_t *e, const char name83[11], uint8_t attr, uint16_t clus, uint32_t size) {
++    memset(e, 0, 32);
++    memcpy(e, name83, 11);
++    e[11] = attr;
++    wr_le16(e + 14, HUCK_FAT_INIT_TIME);
++    wr_le16(e + 16, HUCK_FAT_INIT_DATE);
++    wr_le16(e + 18, HUCK_FAT_INIT_DATE);
++    wr_le16(e + 22, HUCK_FAT_INIT_TIME);
++    wr_le16(e + 24, HUCK_FAT_INIT_DATE);
++    wr_le16(e + 26, clus);
++    wr_le32(e + 28, size);
++}
++
++static void huck_disk_format(void) {
++    memset(disk_ram, 0, disk_sectors * HUCK_DISK_SECTOR_SIZE);
++    memset(disk_meta, 0, sizeof(*disk_meta));
++
++    uint8_t *boot = disk_sector_ptr(0);
++    boot[0] = 0xEB;
++    boot[1] = 0x3C;
++    boot[2] = 0x90;
++    memcpy(boot + 3, "MSDOS5.0", 8);
++    wr_le16(boot + 11, HUCK_DISK_SECTOR_SIZE);
++    boot[13] = 1;
++    wr_le16(boot + 14, 1); // reserved sectors
++    boot[16] = HUCK_DISK_NUM_FATS;
++    wr_le16(boot + 17, HUCK_DISK_ROOT_ENTRIES);
++    wr_le16(boot + 19, (uint16_t)disk_sectors);
++    boot[21] = 0xF8; // media descriptor
++    wr_le16(boot + 22, HUCK_DISK_FAT_SECTORS);
++    wr_le16(boot + 24, 32); // sectors/track
++    wr_le16(boot + 26, 2);  // heads
++    boot[36] = 0x80;        // drive num
++    boot[38] = 0x29;        // boot sig
++    wr_le32(boot + 39, 0x4B435548u);
++    memcpy(boot + 43, "HUCK-OS    ", 11);
++    memcpy(boot + 54, "FAT12   ", 8);
++    boot[510] = 0x55;
++    boot[511] = 0xAA;
++
++    uint8_t *fat1 = disk_sector_ptr(1);
++    fat1[0] = 0xF8;
++    fat1[1] = 0xFF;
++    fat1[2] = 0xFF;
++
++    uint8_t *root = disk_sector_ptr(3);
++    fat_write_dirent(root + 0 * 32u, "HUCK-OS    ", 0x08, 0, 0);
++
++    // Cluster 2: README.TXT (<= 512 B)
++    uint32_t readme_len = (uint32_t)(sizeof(huck_disk_readme) - 1u);
++    if (readme_len > HUCK_DISK_SECTOR_SIZE) {
++        readme_len = HUCK_DISK_SECTOR_SIZE;
++    }
++    memcpy(disk_cluster_ptr(2), huck_disk_readme, readme_len);
++    fat12_set(fat1, 2, 0xFFFu);
++    fat_write_dirent(root + 1 * 32u, "README  TXT", 0x20, 2, readme_len);
++
++    // Clusters 3..7: SLOT1..SLOT5 directories
++    uint16_t next_clus = 8u;
++    huck_store_ensure_init();
++    for (uint8_t slot = 0; slot < HUCK_NUM_SLOTS; slot++) {
++        char sname[11] = { 'S', 'L', 'O', 'T', (char)('1' + slot), ' ', ' ', ' ', ' ', ' ', ' ' };
++        uint16_t dir_clus = (uint16_t)(3u + slot);
++        fat12_set(fat1, dir_clus, 0xFFFu);
++        fat_write_dirent(root + (2u + slot) * 32u, sname, 0x10, dir_clus, 0);
++
++        uint8_t *dir = disk_cluster_ptr(dir_clus);
++        fat_write_dirent(dir + 0 * 32u, ".          ", 0x10, dir_clus, 0);
++        fat_write_dirent(dir + 1 * 32u, "..         ", 0x10, 0, 0);
++
++        uint16_t slen = 0;
++        const char *sdata = huck_store_get_script(slot, &slen);
++        if (sdata && slen > 0) {
++            uint16_t need = (uint16_t)((slen + HUCK_DISK_SECTOR_SIZE - 1u) / HUCK_DISK_SECTOR_SIZE);
++            if ((uint32_t)(next_clus - 2u) + need <= disk_data_clusters) {
++                char fname[11];
++                if (huck_slot_is_bin(slot)) {
++                    memcpy(fname, "APP     BIN", 11);
++                } else if (huck_slot_is_app(slot)) {
++                    memcpy(fname, "APP     C  ", 11);
++                } else {
++                    memcpy(fname, "SCRIPT  TXT", 11);
++                }
++                uint16_t start_clus = next_clus;
++                uint32_t rem = slen;
++                uint32_t off = 0;
++                for (uint16_t c = 0; c < need; c++) {
++                    uint16_t cur = next_clus++;
++                    uint16_t nxt = (c + 1u < need) ? (uint16_t)(cur + 1u) : 0xFFFu;
++                    fat12_set(fat1, cur, nxt);
++                    uint32_t chunk = rem > HUCK_DISK_SECTOR_SIZE ? HUCK_DISK_SECTOR_SIZE : rem;
++                    memcpy(disk_cluster_ptr(cur), (const uint8_t *)sdata + off, chunk);
++                    off += chunk;
++                    rem -= chunk;
++                }
++                fat_write_dirent(dir + 2 * 32u, fname, 0x20, start_clus, slen);
++                disk_meta->init[slot].present = true;
++                memcpy(disk_meta->init[slot].name83, fname, 11);
++                disk_meta->init[slot].len = slen;
++                disk_meta->init[slot].crc = huck_crc32((const uint8_t *)sdata, slen);
++                disk_meta->synced[slot] = disk_meta->init[slot];
++            }
++        }
++    }
++
++    // Mirror FAT1 -> FAT2
++    memcpy(disk_sector_ptr(2), fat1, HUCK_DISK_SECTOR_SIZE);
++}
++
++static char ascii_upper(char c) {
++    if (c >= 'a' && c <= 'z') {
++        return (char)(c - ('a' - 'A'));
++    }
++    return c;
++}
++
++static bool str_ends_with_ci(const char *s, size_t len, const char *suffix) {
++    size_t slen = strlen(suffix);
++    if (len < slen) {
++        return false;
++    }
++    for (size_t i = 0; i < slen; i++) {
++        if (ascii_upper(s[len - slen + i]) != ascii_upper(suffix[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static uint8_t lfn_checksum(const uint8_t name83[11]) {
++    uint8_t sum = 0;
++    for (int i = 0; i < 11; i++) {
++        sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + name83[i]);
++    }
++    return sum;
++}
++
++static void lfn_extract_part(const uint8_t *e, char lfn[65]) {
++    static const uint8_t offsets[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++    uint8_t seq = (uint8_t)(e[0] & 0x1Fu);
++    if (seq == 0u || seq > 5u) {
++        return;
++    }
++    size_t base = (size_t)(seq - 1u) * 13u;
++    for (size_t i = 0; i < 13u; i++) {
++        size_t pos = base + i;
++        if (pos >= 64u) {
++            break;
++        }
++        uint16_t ch = rd_le16(e + offsets[i]);
++        if (ch == 0x0000u || ch == 0xFFFFu) {
++            lfn[pos] = '\0';
++            break;
++        }
++        lfn[pos] = (ch <= 0x7Fu) ? (char)ch : '_';
++    }
++    lfn[64] = '\0';
++}
++
++static bool disk_read_chain_crc_and_head(
++    uint16_t start_clus, uint32_t file_size, uint8_t head_out[36], uint32_t *head_len_out, uint32_t *crc_out) {
++    const uint8_t *fat = disk_sector_ptr(1);
++    if (!fat || file_size == 0u || file_size >= HUCK_SLOT_MAX) {
++        return false;
++    }
++    uint16_t clus = start_clus;
++    uint32_t rem = file_size;
++    uint32_t head_got = 0;
++    uint32_t crc = 0xFFFFFFFFu;
++    uint32_t steps = 0;
++    while (rem > 0u) {
++        if (clus < 2u || (uint32_t)(clus - 2u) >= disk_data_clusters || steps++ >= disk_data_clusters) {
++            return false;
++        }
++        const uint8_t *p = disk_cluster_ptr(clus);
++        if (!p) {
++            return false;
++        }
++        uint32_t chunk = rem > HUCK_DISK_SECTOR_SIZE ? HUCK_DISK_SECTOR_SIZE : rem;
++        crc = huck_crc32_step(crc, p, chunk);
++        if (head_got < 36u) {
++            uint32_t hcopy = chunk < (36u - head_got) ? chunk : (36u - head_got);
++            memcpy(head_out + head_got, p, hcopy);
++            head_got += hcopy;
++        }
++        rem -= chunk;
++        if (rem > 0u) {
++            clus = fat12_get(fat, clus);
++        }
++    }
++    *head_len_out = head_got;
++    *crc_out = ~crc;
++    return true;
++}
++
++static bool disk_read_chain_into_buf(uint16_t start_clus, uint32_t file_size, uint8_t *dst) {
++    const uint8_t *fat = disk_sector_ptr(1);
++    if (!fat || !dst || file_size == 0u || file_size >= HUCK_SLOT_MAX) {
++        return false;
++    }
++    uint16_t clus = start_clus;
++    uint32_t rem = file_size;
++    uint32_t off = 0;
++    uint32_t steps = 0;
++    while (rem > 0u) {
++        if (clus < 2u || (uint32_t)(clus - 2u) >= disk_data_clusters || steps++ >= disk_data_clusters) {
++            return false;
++        }
++        const uint8_t *p = disk_cluster_ptr(clus);
++        if (!p) {
++            return false;
++        }
++        uint32_t chunk = rem > HUCK_DISK_SECTOR_SIZE ? HUCK_DISK_SECTOR_SIZE : rem;
++        memcpy(dst + off, p, chunk);
++        off += chunk;
++        rem -= chunk;
++        if (rem > 0u) {
++            clus = fat12_get(fat, clus);
++        }
++    }
++    return true;
++}
++
++static uint16_t disk_find_slot_dir_cluster(uint8_t slot) {
++    char target[11] = { 'S', 'L', 'O', 'T', (char)('1' + slot), ' ', ' ', ' ', ' ', ' ', ' ' };
++    const uint8_t *root = disk_sector_ptr(3);
++    if (!root) {
++        return 0;
++    }
++    for (uint32_t i = 0; i < HUCK_DISK_ROOT_ENTRIES; i++) {
++        const uint8_t *e = root + i * 32u;
++        if (e[0] == 0x00u) {
++            break;
++        }
++        if (e[0] == 0xE5u || (e[11] & 0x3Fu) == 0x0Fu) {
++            continue;
++        }
++        if ((e[11] & 0x10u) != 0u && memcmp(e, target, 11) == 0) {
++            return rd_le16(e + 26);
++        }
++    }
++    return 0;
++}
++
++static void huck_disk_sync(void) {
++    if (!disk_ram || !disk_meta) {
++        disk_dirty = false;
++        return;
++    }
++    huck_store_ensure_init();
++    huck_store_t *s = get_store();
++    if (!s) {
++        disk_dirty = false;
++        return;
++    }
++    const uint8_t *fat = disk_sector_ptr(1);
++    bool store_changed = false;
++
++    for (uint8_t slot = 0; slot < HUCK_NUM_SLOTS; slot++) {
++        uint16_t dir_clus = disk_find_slot_dir_cluster(slot);
++        if (dir_clus < 2u || (uint32_t)(dir_clus - 2u) >= disk_data_clusters) {
++            continue;
++        }
++
++        bool saw_zero_byte = false;
++        bool still_has_synced = false;
++        bool still_has_init = false;
++
++        bool best_found = false;
++        uint8_t best_prio = 0;
++        uint32_t best_stamp = 0;
++        uint32_t best_seq = 0;
++        uint16_t best_clus = 0;
++        uint32_t best_size = 0;
++        uint32_t best_crc = 0;
++        uint8_t best_name83[11] = {0};
++
++        char lfn[65];
++        uint8_t lfn_sum = 0;
++        bool lfn_active = false;
++        memset(lfn, 0, sizeof(lfn));
++
++        uint16_t cur_clus = dir_clus;
++        uint32_t dir_steps = 0;
++        uint32_t seq_idx = 0;
++        bool dir_done = false;
++
++        while (!dir_done && cur_clus >= 2u && (uint32_t)(cur_clus - 2u) < disk_data_clusters && dir_steps++ < disk_data_clusters) {
++            const uint8_t *dir = disk_cluster_ptr(cur_clus);
++            if (!dir) {
++                break;
++            }
++            for (uint32_t idx = 0; idx < HUCK_DISK_SECTOR_SIZE / 32u; idx++) {
++                const uint8_t *e = dir + idx * 32u;
++                seq_idx++;
++                if (e[0] == 0x00u) {
++                    dir_done = true;
++                    break;
++                }
++                if (e[0] == 0xE5u) {
++                    lfn_active = false;
++                    continue;
++                }
++                if ((e[11] & 0x3Fu) == 0x0Fu) {
++                    if ((e[0] & 0x40u) != 0u) {
++                        memset(lfn, 0, sizeof(lfn));
++                        lfn_sum = e[13];
++                        lfn_active = true;
++                    }
++                    if (lfn_active && e[13] == lfn_sum) {
++                        lfn_extract_part(e, lfn);
++                    } else {
++                        lfn_active = false;
++                    }
++                    continue;
++                }
++
++                bool has_lfn = lfn_active && (lfn_sum == lfn_checksum(e));
++                lfn_active = false;
++
++                // Skip directories, volume labels, system files.
++                if ((e[11] & 0x1Cu) != 0u) {
++                    continue;
++                }
++                if (e[0] == '.' || e[0] == 0x05u) {
++                    continue;
++                }
++                if (has_lfn && lfn[0] == '.') {
++                    continue;
++                }
++                if (memcmp(e, "DESKTOP INI", 11) == 0 || memcmp(e, "THUMBS  DB ", 11) == 0) {
++                    continue;
++                }
++                if (e[0] == '_') {
++                    bool tilde = false;
++                    for (int k = 1; k < 8; k++) {
++                        if (e[k] == '~') {
++                            tilde = true;
++                            break;
++                        }
++                    }
++                    if (tilde) {
++                        continue;
++                    }
++                }
++
++                uint32_t file_size = rd_le32(e + 28);
++                uint16_t first_clus = rd_le16(e + 26);
++                if (file_size == 0u) {
++                    saw_zero_byte = true;
++                    continue;
++                }
++                if (file_size >= HUCK_SLOT_MAX) {
++                    continue;
++                }
++
++                uint8_t head[36];
++                uint32_t head_len = 0;
++                uint32_t crc = 0;
++                if (!disk_read_chain_crc_and_head(first_clus, file_size, head, &head_len, &crc)) {
++                    continue;
++                }
++                // Ignore AppleDouble resource fork files even without LFN.
++                if (head_len >= 4u && head[0] == 0x00u && head[1] == 0x05u && head[2] == 0x16u && head[3] == 0x07u) {
++                    continue;
++                }
++
++                bool ext_bin = (memcmp(e + 8, "BIN", 3) == 0) ||
++                               (has_lfn && str_ends_with_ci(lfn, strlen(lfn), ".bin"));
++                bool ext_c = (memcmp(e + 8, "C  ", 3) == 0) ||
++                             (has_lfn && str_ends_with_ci(lfn, strlen(lfn), ".c"));
++
++                bool is_valid_hbin = false;
++                if (head_len >= sizeof(huck_bin_hdr_t)) {
++                    huck_bin_hdr_t hdr;
++                    memcpy(&hdr, head, sizeof(hdr));
++                    if (hdr.magic == HUCK_BIN_MAGIC &&
++                        hdr.abi_version == HUCK_BIN_ABI_VERSION &&
++                        hdr.total_size >= sizeof(huck_bin_hdr_t) &&
++                        hdr.total_size <= file_size &&
++                        hdr.total_size <= HUCK_BIN_RAM_SIZE) {
++                        is_valid_hbin = true;
++                    }
++                }
++
++                uint8_t prio = 0;
++                if (is_valid_hbin) {
++                    if (slot == 0u) {
++                        // SLOT1 is strictly USB HID DuckyScript keyboard.
++                        continue;
++                    }
++                    prio = 3u;
++                } else if (ext_bin) {
++                    // Reject non-HBIN .bin files so random binaries aren't typed as text.
++                    continue;
++                } else if (ext_c) {
++                    prio = (slot == 0u) ? 1u : 2u;
++                } else {
++                    prio = 1u;
++                }
++
++                bool is_synced = disk_meta->synced[slot].present &&
++                                 memcmp(disk_meta->synced[slot].name83, e, 11) == 0 &&
++                                 disk_meta->synced[slot].len == (uint16_t)file_size &&
++                                 disk_meta->synced[slot].crc == crc;
++                bool is_init = disk_meta->init[slot].present &&
++                               memcmp(disk_meta->init[slot].name83, e, 11) == 0 &&
++                               disk_meta->init[slot].len == (uint16_t)file_size &&
++                               disk_meta->init[slot].crc == crc;
++
++                if (is_synced) {
++                    still_has_synced = true;
++                }
++                if (is_init) {
++                    still_has_init = true;
++                }
++                if (is_synced || is_init) {
++                    continue;
++                }
++
++                uint32_t stamp = ((uint32_t)rd_le16(e + 24) << 16) | (uint32_t)rd_le16(e + 22);
++                if (!best_found ||
++                    prio > best_prio ||
++                    (prio == best_prio && stamp > best_stamp) ||
++                    (prio == best_prio && stamp == best_stamp && seq_idx > best_seq)) {
++                    best_found = true;
++                    best_prio = prio;
++                    best_stamp = stamp;
++                    best_seq = seq_idx;
++                    best_clus = first_clus;
++                    best_size = file_size;
++                    best_crc = crc;
++                    memcpy(best_name83, e, 11);
++                }
++            }
++            if (!dir_done) {
++                cur_clus = fat12_get(fat, cur_clus);
++            }
++        }
++
++        if (!still_has_init) {
++            disk_meta->init[slot].present = false;
++        }
++
++        if (best_found) {
++            if (disk_read_chain_into_buf(best_clus, best_size, (uint8_t *)s->scripts[slot])) {
++                if (best_size < HUCK_SLOT_MAX) {
++                    memset(s->scripts[slot] + best_size, 0, HUCK_SLOT_MAX - best_size);
++                }
++                s->lengths[slot] = (uint16_t)best_size;
++                disk_meta->synced[slot].present = true;
++                memcpy(disk_meta->synced[slot].name83, best_name83, 11);
++                disk_meta->synced[slot].len = (uint16_t)best_size;
++                disk_meta->synced[slot].crc = best_crc;
++                store_changed = true;
++            }
++        } else if (!still_has_synced && !saw_zero_byte && disk_meta->synced[slot].present) {
++            s->lengths[slot] = 0;
++            memset(s->scripts[slot], 0, HUCK_SLOT_MAX);
++            disk_meta->synced[slot].present = false;
++            store_changed = true;
++        }
++    }
++
++    if (store_changed) {
++        pbsys_storage_request_write();
++    }
++    disk_dirty = false;
++}
++
++void huck_display_disk_icon(uint8_t brightness) {
++#if PBIO_CONFIG_LIGHT_MATRIX
++    static const uint8_t disk_bmp[5] = { 0x1E, 0x15, 0x1F, 0x11, 0x1F };
++    if (!pbsys_hub_light_matrix) {
++        return;
++    }
++    for (uint8_t r = 0; r < 5; r++) {
++        uint8_t row_bits = disk_bmp[r];
++        for (uint8_t c = 0; c < 5; c++) {
++            bool is_on = (row_bits & (1u << (4 - c))) != 0;
++            pbio_light_matrix_set_pixel(pbsys_hub_light_matrix, r, c, is_on ? brightness : 0, true);
++        }
++    }
++#else
++    (void)brightness;
++#endif
++}
++
++bool huck_disk_enter(void) {
++    if (huck_mode == HUCK_MODE_DISK) {
++        return true;
++    }
++    if (huck_mode == HUCK_MODE_KEYBOARD || huck_mode == HUCK_MODE_RUN_APP) {
++        huck_stop();
++        huck_done = false;
++    }
++
++    pbsys_main_program_t prog;
++    memset(&prog, 0, sizeof(prog));
++    prog.id = PBSYS_CONFIG_STORAGE_NUM_SLOTS;
++    pbsys_storage_get_program_data(&prog);
++
++    uintptr_t raw_start = (uintptr_t)prog.user_ram_start;
++    uintptr_t raw_end = (uintptr_t)prog.user_ram_end;
++    uintptr_t base = (raw_start + 7u) & ~((uintptr_t)7u);
++    uintptr_t overhead = HUCK_DISK_ALLOC_RESERVE + HUCK_DISK_META_RESERVE;
++    if (raw_end <= base + overhead) {
++        return false;
++    }
++    uint32_t avail_sectors = (uint32_t)((raw_end - (base + overhead)) / HUCK_DISK_SECTOR_SIZE);
++    if (avail_sectors < HUCK_DISK_MIN_SECTORS) {
++        return false;
++    }
++    if (avail_sectors > HUCK_DISK_MAX_SECTORS) {
++        avail_sectors = HUCK_DISK_MAX_SECTORS;
++    }
++
++    disk_alloc_buf = (uint8_t *)base;
++    disk_meta = (huck_disk_meta_t *)(base + HUCK_DISK_ALLOC_RESERVE);
++    disk_ram = (uint8_t *)(base + overhead);
++    disk_sectors = avail_sectors;
++    disk_data_clusters = disk_sectors - HUCK_DISK_DATA_START_SEC;
++    disk_dirty = false;
++    disk_last_write_ms = 0;
++
++    huck_disk_format();
++    disk_ready = true;
++    huck_return_to_app = false;
++    huck_done = false;
++    huck_mode = HUCK_MODE_DISK;
++    pbio_os_request_poll();
++    return true;
++}
++
++void huck_disk_exit(void) {
++    if (huck_mode != HUCK_MODE_DISK) {
++        return;
++    }
++    disk_ready = false;
++    huck_disk_sync();
++    huck_mode = HUCK_MODE_IDLE;
++    huck_done = false;
++    huck_return_to_app = false;
++    pbsys_hmi_connection_changed_handler();
++    pbio_os_request_poll();
++}
++
++void huck_disk_poll(void) {
++    if (huck_mode != HUCK_MODE_DISK || !disk_ready || !disk_dirty) {
++        return;
++    }
++    if ((pbdrv_clock_get_ms() - disk_last_write_ms) >= 350u) {
++        huck_disk_sync();
++    }
++}
++
++bool huck_disk_is_busy(void) {
++    return huck_mode == HUCK_MODE_DISK && disk_dirty;
++}
++
++void *huck_usbd_malloc(uint32_t size) {
++    if (disk_alloc_buf != NULL && size <= HUCK_DISK_ALLOC_RESERVE) {
++        memset(disk_alloc_buf, 0, size);
++        return disk_alloc_buf;
++    }
++    return NULL;
++}
++
++void huck_usbd_free(void *ptr) {
++    (void)ptr;
++}
++
++int8_t huck_msc_init(uint8_t lun) {
++    (void)lun;
++    return 0;
++}
++
++int8_t huck_msc_get_capacity(uint8_t lun, uint32_t *block_num, uint16_t *block_size) {
++    (void)lun;
++    if (!disk_ram || disk_sectors == 0u) {
++        *block_num = 0;
++        *block_size = HUCK_DISK_SECTOR_SIZE;
++        return -1;
++    }
++    *block_num = disk_sectors;
++    *block_size = HUCK_DISK_SECTOR_SIZE;
++    return 0;
++}
++
++int8_t huck_msc_is_ready(uint8_t lun) {
++    (void)lun;
++    return (disk_ready && disk_ram != NULL && huck_mode == HUCK_MODE_DISK) ? 0 : -1;
++}
++
++int8_t huck_msc_is_write_protected(uint8_t lun) {
++    (void)lun;
++    return 0;
++}
++
++int8_t huck_msc_read(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t blk_len) {
++    (void)lun;
++    if (!disk_ready || !disk_ram || blk_addr >= disk_sectors || blk_len > disk_sectors - blk_addr) {
++        return -1;
++    }
++    memcpy(buf, disk_ram + blk_addr * HUCK_DISK_SECTOR_SIZE, (size_t)blk_len * HUCK_DISK_SECTOR_SIZE);
++    return 0;
++}
++
++int8_t huck_msc_write(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t blk_len) {
++    (void)lun;
++    if (!disk_ready || !disk_ram || blk_addr >= disk_sectors || blk_len > disk_sectors - blk_addr) {
++        return -1;
++    }
++    memcpy(disk_ram + blk_addr * HUCK_DISK_SECTOR_SIZE, buf, (size_t)blk_len * HUCK_DISK_SECTOR_SIZE);
++    disk_dirty = true;
++    disk_last_write_ms = pbdrv_clock_get_ms();
++    return 0;
++}
++
++int8_t huck_msc_get_max_lun(void) {
++    return 0;
 +}
 +
 +#endif // PBSYS_CONFIG_STORAGE
